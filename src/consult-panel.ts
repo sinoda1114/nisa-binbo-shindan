@@ -235,8 +235,8 @@ export function mountConsult(desk: HTMLElement, result: ConsultResult): void {
       return;
     }
     thread = settleConsult(asked, question, reply);
+    needsTurnstile = !reply.ok && (reply.reason === "unverified" || reply.reason === "turnstile_required");
     if (reply.ok) {
-      needsTurnstile = false;
       paint(thread.messages, "ready");
       return;
     }
