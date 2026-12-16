@@ -12,6 +12,11 @@ export const consultLimit: {
   readonly messages: number;
 };
 
+export const consultCopy: {
+  readonly unverified: string;
+  readonly limited: string;
+};
+
 export const verdicts: Record<ScreenVerdict, ScreenVerdictCopy>;
 
 export const findings: readonly string[];

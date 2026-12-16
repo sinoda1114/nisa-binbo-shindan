@@ -1,4 +1,7 @@
+import { Ratelimit } from "@upstash/ratelimit";
+import { Redis } from "@upstash/redis";
 import {
+  consultCopy,
   consultLimit,
   findings as knownFindingTexts,
   verdicts,
@@ -62,26 +65,23 @@ const VERDICT_BY_LABEL = new Map(
 
 const KNOWN_FINDINGS = new Set(knownFindingTexts);
 
-const CALL_WINDOW_MS = 60_000;
-const MAX_CALLS_PER_WINDOW = 8;
-const callTimes = new Map<string, number[]>();
+const TURNSTILE_VERIFY_URL = "https://challenges.cloudflare.com/turnstile/v0/siteverify";
+const TURNSTILE_TOKEN_MAX = 2_048;
 
-export function allowGeminiCall(ip: string, now: number): boolean {
-  const recent = (callTimes.get(ip) ?? []).filter((time) => now - time < CALL_WINDOW_MS);
-  if (recent.length >= MAX_CALLS_PER_WINDOW) {
-    callTimes.set(ip, recent);
-    return false;
-  }
-  recent.push(now);
-  callTimes.set(ip, recent);
-  return true;
-}
+const RATE_LIMITS = [
+  { prefix: "nisa:ip-minute", scope: "ip", limiter: Ratelimit.slidingWindow(8, "60 s") },
+  { prefix: "nisa:ip-day", scope: "ip", limiter: Ratelimit.fixedWindow(30, "1 d") },
+  { prefix: "nisa:app-day", scope: "app", limiter: Ratelimit.fixedWindow(300, "1 d") },
+] as const;
+
+const RATE_LIMIT_TIMEOUT_MS = 3_000;
 
 function callerIp(request: Request): string {
-  const forwarded = request.headers.get("x-forwarded-for");
-  const first = forwarded?.split(",")[0]?.trim();
-  if (first && first.length > 0 && first.length <= 80) {
-    return first;
+  const real = request.headers.get("x-real-ip")?.trim();
+  const forwarded = request.headers.get("x-forwarded-for")?.split(",")[0]?.trim();
+  const ip = real || forwarded;
+  if (ip && ip.length <= 80) {
+    return ip;
   }
   return "unknown";
 }
@@ -91,18 +91,23 @@ type ConsultInput = {
   messages: ConsultMessage[];
 };
 
+type ConsultRequest = ConsultInput & { turnstileToken: string | undefined };
+
+type ConsultEnv = Readonly<Record<string, string | undefined>>;
+
 type ConsultDeps = {
-  apiKey: string | undefined;
-  fetchImpl?: typeof fetch;
+  env: ConsultEnv;
+  fetchImpl: typeof fetch;
 };
 
 type Reply =
   | { ok: true; text: string }
-  | { ok: false; reason: "unconfigured" | "unavailable" };
+  | { ok: false; reason: "unconfigured" | "unavailable" }
+  | { ok: false; reason: "unverified" | "limited"; message: string };
 
-function readApiKey(): string | undefined {
-  const proc = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process;
-  return proc?.env?.GEMINI_API_KEY;
+function processEnv(): ConsultEnv {
+  const proc = (globalThis as { process?: { env?: ConsultEnv } }).process;
+  return proc?.env ?? {};
 }
 
 function normalizeKey(value: string | undefined): string | undefined {
@@ -199,7 +204,7 @@ function readMessages(value: unknown): ConsultMessage[] | undefined {
   return messages;
 }
 
-function readInput(raw: string): ConsultInput | undefined {
+function readInput(raw: string): ConsultRequest | undefined {
   if (raw.length > LIMIT.body) {
     return undefined;
   }
@@ -217,7 +222,72 @@ function readInput(raw: string): ConsultInput | undefined {
   if (!result || !messages) {
     return undefined;
   }
-  return { result, messages };
+  return { result, messages, turnstileToken: readBounded(payload.turnstileToken, TURNSTILE_TOKEN_MAX) };
+}
+
+async function passesTurnstile(
+  fetchImpl: typeof fetch,
+  secret: string,
+  token: string | undefined,
+  ip: string,
+): Promise<boolean> {
+  if (!token) {
+    return false;
+  }
+  const form = new URLSearchParams({ secret, response: token });
+  if (ip !== "unknown") {
+    form.set("remoteip", ip);
+  }
+  try {
+    const response = await fetchImpl(TURNSTILE_VERIFY_URL, {
+      method: "POST",
+      body: form,
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!response.ok) {
+      return false;
+    }
+    const payload: unknown = await response.json();
+    return isRecord(payload) && payload.success === true;
+  } catch {
+    return false;
+  }
+}
+
+function upstashConfig(env: ConsultEnv): { url: string; token: string } | undefined {
+  const pairs = [
+    [env.UPSTASH_REDIS_REST_URL, env.UPSTASH_REDIS_REST_TOKEN],
+    [env.KV_REST_API_URL, env.KV_REST_API_TOKEN],
+  ];
+  for (const [rawUrl, rawToken] of pairs) {
+    const url = normalizeKey(rawUrl);
+    const token = normalizeKey(rawToken);
+    if (url && token) {
+      return { url, token };
+    }
+  }
+  return undefined;
+}
+
+async function withinRateLimit(config: { url: string; token: string }, ip: string): Promise<boolean> {
+  const redis = new Redis({ ...config, retry: { retries: 1, backoff: () => 50 } });
+  for (const { prefix, scope, limiter } of RATE_LIMITS) {
+    const ratelimit = new Ratelimit({
+      redis,
+      prefix,
+      limiter,
+      ephemeralCache: false,
+      timeout: RATE_LIMIT_TIMEOUT_MS,
+    });
+    const outcome = await ratelimit.limit(scope === "ip" ? ip : "all");
+    if (outcome.reason === "timeout") {
+      throw new Error("rate limit timed out");
+    }
+    if (!outcome.success) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function formatResult(result: ConsultResult): string {
@@ -306,11 +376,14 @@ function readModelText(payload: unknown): string | undefined {
   return joined.slice(0, consultLimit.model);
 }
 
-export async function handleConsult(request: Request, deps?: ConsultDeps): Promise<Response> {
+export async function handleConsult(
+  request: Request,
+  { env, fetchImpl }: ConsultDeps = { env: processEnv(), fetchImpl: fetch },
+): Promise<Response> {
   if (request.method !== "POST") {
     return new Response(null, { status: 405, headers: { "cache-control": "no-store" } });
   }
-  const apiKey = normalizeKey(deps ? deps.apiKey : readApiKey());
+  const apiKey = normalizeKey(env.GEMINI_API_KEY);
   if (!apiKey) {
     return json(503, { ok: false, reason: "unconfigured" });
   }
@@ -318,10 +391,32 @@ export async function handleConsult(request: Request, deps?: ConsultDeps): Promi
   if (!input) {
     return json(400, { ok: false, reason: "unavailable" });
   }
-  if (!deps && !allowGeminiCall(callerIp(request), Date.now())) {
-    return json(429, { ok: false, reason: "unavailable" });
+  const onVercel = normalizeKey(env.VERCEL_ENV) !== undefined;
+  const ip = callerIp(request);
+  if (onVercel) {
+    const secret = normalizeKey(env.TURNSTILE_SECRET_KEY);
+    if (!secret) {
+      return json(503, { ok: false, reason: "unconfigured" });
+    }
+    if (!(await passesTurnstile(fetchImpl, secret, input.turnstileToken, ip))) {
+      return json(403, { ok: false, reason: "unverified", message: consultCopy.unverified });
+    }
   }
-  const fetchImpl = deps?.fetchImpl ?? fetch;
+  const upstash = upstashConfig(env);
+  if (!upstash && onVercel) {
+    return json(503, { ok: false, reason: "unconfigured" });
+  }
+  if (upstash) {
+    let allowed: boolean;
+    try {
+      allowed = await withinRateLimit(upstash, ip);
+    } catch {
+      return json(503, { ok: false, reason: "unavailable" });
+    }
+    if (!allowed) {
+      return json(429, { ok: false, reason: "limited", message: consultCopy.limited });
+    }
+  }
   let upstream: Response;
   try {
     upstream = await fetchImpl(GEMINI_URL, {

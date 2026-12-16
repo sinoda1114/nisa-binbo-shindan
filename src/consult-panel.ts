@@ -6,8 +6,11 @@ import {
   type ConsultReply,
   type ConsultResult,
 } from "./consult";
+import { loadTurnstile, turnstileToken } from "./turnstile";
 
-type Phase = "pending" | "ready" | "unconfigured" | "failed";
+type Phase = "pending" | "ready" | "unconfigured" | "unverified" | "limited" | "failed";
+
+const TURNSTILE_SITE_KEY = import.meta.env.VITE_TURNSTILE_SITE_KEY?.trim() || undefined;
 
 function el<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -27,6 +30,7 @@ function el<K extends keyof HTMLElementTagNameMap>(
 async function requestConsult(
   result: ConsultResult,
   messages: readonly ConsultMessage[],
+  turnstile: string | undefined,
   signal: AbortSignal,
 ): Promise<ConsultReply> {
   let response: Response;
@@ -37,6 +41,7 @@ async function requestConsult(
       body: JSON.stringify({
         result,
         messages: messages.slice(-CONSULT_LIMIT.messages),
+        turnstileToken: turnstile,
       }),
       signal,
     });
@@ -52,6 +57,9 @@ async function requestConsult(
 
 export function mountConsult(desk: HTMLElement, sheet: HTMLElement, result: ConsultResult): void {
   desk.classList.add("has-consult");
+  if (TURNSTILE_SITE_KEY) {
+    loadTurnstile().catch(() => undefined);
+  }
   const fab = el("button", "consult-fab", CONSULT_COPY.fab);
   fab.type = "button";
   fab.setAttribute("aria-haspopup", "dialog");
@@ -195,8 +203,10 @@ export function mountConsult(desk: HTMLElement, sheet: HTMLElement, result: Cons
         dialog.append(status(CONSULT_COPY.unconfigured));
         focusClose(dialog);
         return;
+      case "unverified":
+      case "limited":
       case "failed":
-        dialog.append(status(CONSULT_COPY.failed));
+        dialog.append(status(CONSULT_COPY[phase]));
         focusClose(dialog);
         return;
       case "pending":
@@ -224,7 +234,15 @@ export function mountConsult(desk: HTMLElement, sheet: HTMLElement, result: Cons
     const next = new AbortController();
     controller = next;
     paint(pending, "pending");
-    const reply = await requestConsult(result, pending, next.signal);
+    const visitor = await verifyVisitor(next.signal);
+    if (next.signal.aborted || controller !== next) {
+      return;
+    }
+    if (!visitor.ok) {
+      paint(pending, "unverified");
+      return;
+    }
+    const reply = await requestConsult(result, pending, visitor.token, next.signal);
     if (next.signal.aborted || controller !== next) {
       return;
     }
@@ -233,12 +251,41 @@ export function mountConsult(desk: HTMLElement, sheet: HTMLElement, result: Cons
       paint(messages, "ready");
       return;
     }
-    if (reply.reason === "unconfigured") {
-      messages = [];
-      paint([], "unconfigured");
-      return;
+    switch (reply.reason) {
+      case "unconfigured":
+        messages = [];
+        paint([], "unconfigured");
+        return;
+      case "unverified":
+      case "limited":
+        paint(pending, reply.reason);
+        return;
+      case "unavailable":
+        paint(pending, "failed");
+        return;
+      default: {
+        const unreachable: never = reply.reason;
+        return unreachable;
+      }
     }
-    paint(pending, "failed");
+  }
+
+  async function verifyVisitor(
+    signal: AbortSignal,
+  ): Promise<{ ok: true; token: string | undefined } | { ok: false }> {
+    if (!TURNSTILE_SITE_KEY) {
+      return { ok: true, token: undefined };
+    }
+    if (!dialog) {
+      return { ok: false };
+    }
+    const slot = el("div", "consult-turnstile");
+    dialog.append(slot);
+    try {
+      return { ok: true, token: await turnstileToken(slot, TURNSTILE_SITE_KEY, signal) };
+    } catch {
+      return { ok: false };
+    }
   }
 
   function open() {

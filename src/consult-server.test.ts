@@ -1,11 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
-import { GEMINI_MODEL, allowGeminiCall, geminiRequestBody, handleConsult } from "../api/consult";
-import { consultLimit, findings, verdicts } from "../server/screen-copy.js";
-import { CONSULT_LIMIT, VERDICT_LABEL } from "./consult";
+import { GEMINI_MODEL, geminiRequestBody, handleConsult } from "../api/consult";
+import { consultCopy, consultLimit, findings, verdicts } from "../server/screen-copy.js";
+import { CONSULT_COPY, CONSULT_LIMIT, VERDICT_LABEL } from "./consult";
 import { VERDICT_COPY } from "./diagnosis/diagnose";
 import { RULES } from "./diagnosis/rules";
 
 const KEY = "test-gemini-key";
+const LOCAL = { GEMINI_API_KEY: KEY };
 
 const deferred = RULES.find((rule) => rule.id === "quota-deferred");
 if (!deferred) {
@@ -30,6 +31,7 @@ function post(body: unknown): Request {
 describe("server screen copy", () => {
   it("matches the on-screen verdicts, findings, and limits", () => {
     expect(consultLimit).toEqual(CONSULT_LIMIT);
+    expect(consultCopy).toEqual({ unverified: CONSULT_COPY.unverified, limited: CONSULT_COPY.limited });
     const verdictsOnScreen = Object.keys(VERDICT_COPY) as Array<keyof typeof VERDICT_COPY>;
     expect(Object.keys(verdicts).sort()).toEqual([...verdictsOnScreen].sort());
     for (const verdict of verdictsOnScreen) {
@@ -44,23 +46,11 @@ describe("server screen copy", () => {
   });
 });
 
-describe("allowGeminiCall", () => {
-  it("stops the ninth call inside the same minute", () => {
-    const ip = "203.0.113.10";
-    const start = 1_700_000_000_000;
-    for (let i = 0; i < 8; i += 1) {
-      expect(allowGeminiCall(ip, start + i)).toBe(true);
-    }
-    expect(allowGeminiCall(ip, start + 9)).toBe(false);
-    expect(allowGeminiCall(ip, start + 60_000)).toBe(true);
-  });
-});
-
 describe("handleConsult", () => {
   it("does not call Gemini when the key is missing", async () => {
     const fetchImpl = vi.fn();
     const response = await handleConsult(post({ result, messages: [] }), {
-      apiKey: undefined,
+      env: {},
       fetchImpl,
     });
     expect(response.status).toBe(503);
@@ -71,7 +61,7 @@ describe("handleConsult", () => {
   it("treats a blank key as unconfigured", async () => {
     const fetchImpl = vi.fn();
     const response = await handleConsult(post({ result, messages: [] }), {
-      apiKey: "  ",
+      env: { GEMINI_API_KEY: "  " },
       fetchImpl,
     });
     expect(await response.json()).toEqual({ ok: false, reason: "unconfigured" });
@@ -104,7 +94,7 @@ describe("handleConsult", () => {
         messages: [{ role: "user", text: "今年中に使うものですか" }],
         answers: { quotaPlan: "defer" },
       }),
-      { apiKey: KEY, fetchImpl },
+      { env: LOCAL, fetchImpl },
     );
 
     expect(response.status).toBe(200);
@@ -153,7 +143,7 @@ describe("handleConsult", () => {
           { role: "user", text: "今年中に使うものですか" },
         ],
       }),
-      { apiKey: KEY, fetchImpl },
+      { env: LOCAL, fetchImpl },
     );
     expect(accepted.status).toBe(200);
     const rejected = await handleConsult(
@@ -161,7 +151,7 @@ describe("handleConsult", () => {
         result,
         messages: [{ role: "user", text: "あ".repeat(601) }],
       }),
-      { apiKey: KEY, fetchImpl },
+      { env: LOCAL, fetchImpl },
     );
     expect(rejected.status).toBe(400);
     expect(fetchImpl).toHaveBeenCalledTimes(1);
@@ -174,7 +164,7 @@ describe("handleConsult", () => {
         result: { ...result, headline: "この株を買ってください" },
         messages: [{ role: "user", text: "おすすめは" }],
       }),
-      { apiKey: KEY, fetchImpl },
+      { env: LOCAL, fetchImpl },
     );
     expect(response.status).toBe(400);
     expect(fetchImpl).not.toHaveBeenCalled();
@@ -207,7 +197,7 @@ describe("handleConsult", () => {
           },
           messages: [],
         }),
-        { apiKey: KEY, fetchImpl },
+        { env: LOCAL, fetchImpl },
       );
       expect(response.status).toBe(200);
     }
@@ -217,7 +207,7 @@ describe("handleConsult", () => {
           result: { ...result, findings: [{ title: rule.title, detail: rule.detail }] },
           messages: [],
         }),
-        { apiKey: KEY, fetchImpl },
+        { env: LOCAL, fetchImpl },
       );
       expect(response.status).toBe(200);
     }
@@ -239,7 +229,7 @@ describe("handleConsult", () => {
         },
         messages: [],
       }),
-      { apiKey: KEY, fetchImpl },
+      { env: LOCAL, fetchImpl },
     );
     expect(response.status).toBe(200);
   });
@@ -249,7 +239,7 @@ describe("handleConsult", () => {
       throw new Error(`network ${KEY}`);
     };
     const response = await handleConsult(post({ result, messages: [] }), {
-      apiKey: KEY,
+      env: LOCAL,
       fetchImpl,
     });
     expect(response.status).toBe(502);
@@ -260,7 +250,7 @@ describe("handleConsult", () => {
     const fetchImpl: typeof fetch = async () =>
       Response.json({ error: { message: `rejected ${KEY}` } }, { status: 400 });
     const response = await handleConsult(post({ result, messages: [] }), {
-      apiKey: KEY,
+      env: LOCAL,
       fetchImpl,
     });
     expect(response.status).toBe(502);

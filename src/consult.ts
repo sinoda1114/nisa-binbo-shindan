@@ -14,6 +14,8 @@ export const CONSULT_COPY = {
   opening: "診断結果を読んでいます",
   sending: "送っています",
   failed: "相談を続けられませんでした。閉じて、もう一度開いてください。",
+  unverified: "利用の確認が取れませんでした。閉じて、もう一度開いてください。",
+  limited: "相談できる回数を超えました。時間をおいて、もう一度開いてください。",
   send: "送る",
   placeholder: "次に何を確認すればよいか",
   note: "この結果について、次に確認することを相談できます。投資助言ではありません。銘柄の推奨や税額の計算はしません。",
@@ -36,9 +38,11 @@ export type ConsultMessage = {
   text: string;
 };
 
-export type ConsultReply =
-  | { ok: true; text: string }
-  | { ok: false; reason: "unconfigured" | "unavailable" };
+export type ConsultFailure = "unconfigured" | "unavailable" | "unverified" | "limited";
+
+export type ConsultReply = { ok: true; text: string } | { ok: false; reason: ConsultFailure };
+
+const FAILURES: readonly ConsultFailure[] = ["unconfigured", "unverified", "limited"];
 
 export const CONSULT_LIMIT = {
   user: 600,
@@ -71,8 +75,9 @@ export function readConsultReply(payload: unknown): ConsultReply {
   ) {
     return { ok: true, text: payload.text.trim() };
   }
-  if ("reason" in payload && payload.reason === "unconfigured") {
-    return { ok: false, reason: "unconfigured" };
+  const reason = "reason" in payload ? FAILURES.find((failure) => failure === payload.reason) : undefined;
+  if (reason) {
+    return { ok: false, reason };
   }
   return { ok: false, reason: "unavailable" };
 }

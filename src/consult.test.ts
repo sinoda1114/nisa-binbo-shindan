@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { CONSULT_COPY, CONSULT_LIMIT, consultResult } from "./consult";
+import { CONSULT_COPY, CONSULT_LIMIT, consultResult, readConsultReply } from "./consult";
 
 describe("consultResult", () => {
   it("sends the on-screen wording and drops finding ids", () => {
@@ -42,3 +42,16 @@ describe("consultResult", () => {
   });
 });
 
+
+describe("readConsultReply", () => {
+  it("keeps the failure reasons the panel words differently", () => {
+    for (const reason of ["unconfigured", "unverified", "limited"] as const) {
+      expect(readConsultReply({ ok: false, reason, message: "x" })).toEqual({ ok: false, reason });
+    }
+    expect(readConsultReply({ ok: false, reason: "something-else" })).toEqual({
+      ok: false,
+      reason: "unavailable",
+    });
+    expect(readConsultReply({ ok: true, text: " 答え " })).toEqual({ ok: true, text: "答え" });
+  });
+});
