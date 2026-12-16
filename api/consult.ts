@@ -86,6 +86,35 @@ function callerIp(request: Request): string {
   return "unknown";
 }
 
+const HEXTET = /^[0-9a-f]{1,4}$/;
+
+export function rateLimitKey(ip: string): string {
+  if (!ip.includes(":")) {
+    return ip;
+  }
+  const address = ip.split("%")[0]?.toLowerCase() ?? "";
+  const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(address);
+  if (mapped?.[1]) {
+    return mapped[1];
+  }
+  const halves = address.split("::");
+  if (halves.length > 2) {
+    return address;
+  }
+  const head = halves[0] ? halves[0].split(":") : [];
+  const tail = halves[1] ? halves[1].split(":") : [];
+  const width = (parts: string[]) => parts.reduce((sum, part) => sum + (part.includes(".") ? 2 : 1), 0);
+  const missing = 8 - width(head) - width(tail);
+  if (missing < 0 || (halves.length === 1 && missing !== 0)) {
+    return address;
+  }
+  const prefix = [...head, ...Array<string>(missing).fill("0"), ...tail].slice(0, 4);
+  if (!prefix.every((part) => HEXTET.test(part))) {
+    return address;
+  }
+  return `${prefix.map((part) => parseInt(part, 16).toString(16)).join(":")}::/64`;
+}
+
 type ConsultInput = {
   result: ConsultResult;
   messages: ConsultMessage[];
@@ -409,7 +438,7 @@ export async function handleConsult(
   if (upstash) {
     let allowed: boolean;
     try {
-      allowed = await withinRateLimit(upstash, ip);
+      allowed = await withinRateLimit(upstash, rateLimitKey(ip));
     } catch {
       return json(503, { ok: false, reason: "unavailable" });
     }

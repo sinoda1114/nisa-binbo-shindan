@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { handleConsult } from "../api/consult";
+import { handleConsult, rateLimitKey } from "../api/consult";
 import { CONSULT_COPY, VERDICT_LABEL } from "./consult";
 import { VERDICT_COPY } from "./diagnosis/diagnose";
 
@@ -209,6 +209,34 @@ describe("consult guard on Vercel", () => {
     expect(gemini).toHaveLength(0);
   });
 
+  it("does not touch Upstash when the body or Turnstile fails", async () => {
+    const upstash = fakeUpstash();
+    const { fetchImpl } = cloudflareAndGemini();
+    await handleConsult(post({ result: { ...result, headline: "別の文" }, messages: [], turnstileToken: "t" }), {
+      env: VERCEL,
+      fetchImpl,
+    });
+    await handleConsult(post({ result, messages: [], turnstileToken: "t" }), {
+      env: { ...VERCEL, TURNSTILE_SECRET_KEY: FAIL_SECRET },
+      fetchImpl,
+    });
+    await handleConsult(post({ result, messages: [] }), { env: VERCEL, fetchImpl });
+    expect(upstash.keys).toEqual([]);
+  });
+
+  it("counts IPv6 addresses in the same /64 together", async () => {
+    const upstash = fakeUpstash();
+    const { fetchImpl } = cloudflareAndGemini();
+    const ask = (ip: string) =>
+      handleConsult(post({ result, messages: [], turnstileToken: "token" }, ip), { env: VERCEL, fetchImpl });
+    for (let i = 1; i <= 8; i += 1) {
+      expect((await ask(`2001:db8:1:2::${i}`)).status).toBe(200);
+    }
+    expect((await ask("2001:db8:1:2:ffff:ffff:ffff:ffff")).status).toBe(429);
+    expect((await ask("2001:db8:1:3::1")).status).toBe(200);
+    expect(upstash.keys.some((key) => key.includes("2001:db8:1:2::/64"))).toBe(true);
+  });
+
   it("allows 8 calls a minute per IP", async () => {
     fakeUpstash();
     const { fetchImpl, gemini } = cloudflareAndGemini();
@@ -264,5 +292,17 @@ describe("consult guard in local dev", () => {
     expect(response.status).toBe(200);
     expect(siteverify).toHaveLength(0);
     expect(gemini).toHaveLength(1);
+  });
+});
+
+describe("rateLimitKey", () => {
+  it("keeps IPv4 and cuts IPv6 to its /64", () => {
+    expect(rateLimitKey("198.51.100.7")).toBe("198.51.100.7");
+    expect(rateLimitKey("2001:0DB8:0001:0002:aaaa:bbbb:cccc:dddd")).toBe("2001:db8:1:2::/64");
+    expect(rateLimitKey("2001:db8::1")).toBe("2001:db8:0:0::/64");
+    expect(rateLimitKey("::1")).toBe("0:0:0:0::/64");
+    expect(rateLimitKey("fe80::1%eth0")).toBe("fe80:0:0:0::/64");
+    expect(rateLimitKey("::ffff:203.0.113.5")).toBe("203.0.113.5");
+    expect(rateLimitKey("2001:db8:1:2:3:4:192.0.2.1")).toBe("2001:db8:1:2::/64");
   });
 });

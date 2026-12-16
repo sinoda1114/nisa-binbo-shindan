@@ -16,7 +16,7 @@ Framework は Vite、Build Command は `npm test && npm run build`、Output は 
 | `TURNSTILE_SECRET_KEY` | Vercel（Production・Preview） | 同じウィジェットのシークレットキー |
 | `UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN` | Vercel（Production・Preview） | Upstash Redis の REST 接続先。Vercel Marketplace 連携が入れる `KV_REST_API_URL` / `KV_REST_API_TOKEN` でもよい |
 
-回数は、IP ごとに 1 分 8 回・1 日 30 回、アプリ全体で 1 日 300 回です。Redis のキーは `nisa:` で始まり、IP を回数のキーとして最長 1 日持ちます。Redis が答えないときは相談を止めます。トークンは 1 回の送信ごとに取り直します。
+回数は、IP ごとに 1 分 8 回・1 日 30 回、アプリ全体で 1 日 300 回です。Redis のキーは `nisa:` で始まり、IP（IPv6 は /64 単位）を回数のキーとして最長 1 日持ちます。全体の回数は、入力の検証と Turnstile を通った呼び出しだけを数えます。Redis が答えないときは相談を止めます。トークンは 1 回の送信ごとに取り直します。
 
 ## ローカル
 
