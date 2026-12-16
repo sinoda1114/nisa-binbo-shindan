@@ -20,6 +20,8 @@ npm run dev
 
 表示された URL をブラウザで開きます。`npm run build` は本番用の静的ファイルを `dist` に出します。
 
+結果画面の相談は、Vercel の Production でだけ AI が答えます。Vertex AI を Vercel の OIDC と GCP の Workload Identity 連携で呼び、API キーは使いません。必要な環境変数は `GCP_PROJECT_ID`・`GCP_PROJECT_NUMBER`・`GCP_SERVICE_ACCOUNT_EMAIL`・`GCP_WORKLOAD_IDENTITY_POOL_ID`・`GCP_WORKLOAD_IDENTITY_POOL_PROVIDER_ID`・`GCP_VERTEX_LOCATION` です。ローカルと Preview では相談は 503 か 502 で止まります。詳しくは [docs/hosting.md](docs/hosting.md) にあります。
+
 ## 金融リテラシー診断
 
 開始画面で、NISA貧乏診断とは別に選べます。見るのは、日本の個人向けの制度の数字、口座の種類、税金の扱い、よくある誤解です。NISAの使い方の取りこぼしを判定する診断とは別です。銘柄や金額は勧めません。税額は計算しません。

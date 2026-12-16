@@ -21,6 +21,8 @@
   "dependencies": {
     "@upstash/ratelimit": "2.2.4",
     "@upstash/redis": "1.41.1",
+    "@vercel/oidc": "6.0.1",
+    "google-auth-library": "11.4.1",
     "modern-screenshot": "^4.7.0"
   }
 }
