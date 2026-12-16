@@ -362,7 +362,7 @@ function renderResult(diagnosis: Diagnosis) {
     destinations: shareTargets(diagnosis),
     linkText: linkToCopy(),
   });
-  mountConsult(desk, card, consultResult(diagnosis));
+  mountConsult(desk, consultResult(diagnosis));
 }
 
 function render() {

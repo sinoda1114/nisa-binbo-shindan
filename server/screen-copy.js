@@ -1,6 +1,7 @@
 // 画面に出る診断文。scripts/emit-consult-copy.ts が src から書く。
 // Vercel は api/*.ts だけを JavaScript にする。../src は関数の中で解決できない。
 export const consultLimit = {"user":600,"model":2000,"messages":25};
+export const consultCopy = {"unverified":"利用の確認が取れませんでした。閉じて、もう一度開いてください。","limited":"相談できる回数を超えました。時間をおいて、もう一度開いてください。"};
 export const verdicts = {
   "loss": {
     "label": "損している",
