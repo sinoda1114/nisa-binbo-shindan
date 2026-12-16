@@ -19,7 +19,7 @@ Framework は Vite、Build Command は `npm test && npm run build`、Output は 
 | `GCP_WORKLOAD_IDENTITY_POOL_PROVIDER_ID` | Vercel（Production） | 同じプールの Vercel 用プロバイダの ID |
 | `GCP_VERTEX_LOCATION` | Vercel（Production） | `global` |
 
-GCP 側の信頼設定は Production の OIDC トークンだけを通します。Preview とローカルでは相談は 503（`unconfigured`）か 502（`unavailable`）で止まり、AI は動きません。どれかの変数が無いか形が違うと 503 を返し、サーバーのログに変数の名前だけを出します（値は出しません）。Google 側の失敗は、HTTP ステータスと Google のエラーとしてログに出します。トークンと会話の中身はログに出しません。
+GCP 側の信頼設定は Production の OIDC トークンだけを通します。Preview とローカルでは相談は 503（`unconfigured`）か 502（`unavailable`）で止まり、AI は動きません。どれかの変数が無いか形が違うと 503 を返し、サーバーのログに変数の名前だけを出します（値は出しません）。Google 側の失敗は、HTTP ステータスと、Google のエラーの `status`・`code`・`reason`・`domain` だけをログに出します。エラーの自由文、トークン、会話の中身はログに出しません。
 
 ## 相談の保護
 

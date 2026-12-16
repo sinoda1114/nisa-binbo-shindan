@@ -545,47 +545,55 @@ export function vertexGenerateUrl(config: VertexConfig): string {
   return `https://${host}/v1/projects/${config.projectId}/locations/${config.location}/publishers/google/models/${GEMINI_MODEL}:generateContent`;
 }
 
-const LOG_TEXT_MAX = 300;
 const AUTH_TIMEOUT_MS = 10_000;
 const GENERATE_TIMEOUT_MS = 20_000;
-
-/** Google's error text is ASCII; the result and the user's turns are Japanese, so non-ASCII runs are dropped too. */
-function redactForLog(text: string, userTexts: readonly string[] = []): string {
-  const scrubbed = userTexts.reduce((acc, userText) => acc.split(userText).join("[user]"), text);
-  return scrubbed
-    .replace(/eyJ[\w-]+\.[\w-]+\.[\w-]*/g, "[jwt]")
-    .replace(/ya29\.[\w.-]+/g, "[token]")
-    .replace(/[^\x20-\x7e]+/g, "[…]")
-    .slice(0, LOG_TEXT_MAX);
-}
 
 function logUpstream(stage: "auth" | "generateContent" | "reply", detail: Record<string, unknown>): undefined {
   console.error(`consult: Vertex AI ${stage} failed`, detail);
   return undefined;
 }
 
-function describeError(error: unknown): Record<string, unknown> {
-  if (!(error instanceof Error)) {
-    return { message: redactForLog(String(error)) };
-  }
-  const status = (error as { status?: unknown }).status;
-  return { name: error.name, status, message: redactForLog(error.message) };
+function pickString(value: unknown): string | undefined {
+  return typeof value === "string" ? value : undefined;
 }
 
-async function readGoogleError(
-  response: Response,
-  userTexts: readonly string[],
-): Promise<{ status?: string; message?: string }> {
-  const text = await response.text().catch(() => "");
-  try {
-    const error = (JSON.parse(text) as { error?: { status?: unknown; message?: unknown } }).error;
-    return {
-      ...(typeof error?.status === "string" ? { status: error.status } : {}),
-      ...(typeof error?.message === "string" ? { message: redactForLog(error.message, userTexts) } : {}),
-    };
-  } catch {
-    return {};
+function pickCode(value: unknown): string | number | undefined {
+  return typeof value === "number" || typeof value === "string" ? value : undefined;
+}
+
+/** Free-text messages can carry tokens or the conversation, so only structured fields reach the log. */
+function describeError(error: unknown): Record<string, unknown> {
+  if (!(error instanceof Error)) {
+    return { name: typeof error };
   }
+  const { status, code } = error as { status?: unknown; code?: unknown };
+  return { name: error.name, status: pickCode(status), code: pickCode(code) };
+}
+
+type GoogleError = {
+  status: string | undefined;
+  code: number | string | undefined;
+  reason: string | undefined;
+  domain: string | undefined;
+};
+
+async function readGoogleError(response: Response): Promise<GoogleError> {
+  const text = await response.text().catch(() => "");
+  let error: unknown;
+  try {
+    error = (JSON.parse(text) as { error?: unknown }).error;
+  } catch {
+    error = undefined;
+  }
+  const record = isRecord(error) ? error : {};
+  const details = Array.isArray(record.details) ? record.details : [];
+  const info = details.find((detail): detail is Record<string, unknown> => isRecord(detail) && "reason" in detail);
+  return {
+    status: pickString(record.status),
+    code: pickCode(record.code),
+    reason: pickString(info?.reason),
+    domain: pickString(info?.domain),
+  };
 }
 
 function createVertexAuthClient(config: VertexConfig) {
@@ -662,12 +670,13 @@ async function requestVertexReply(
     return logUpstream("generateContent", describeError(error));
   }
   if (!upstream.ok) {
-    const userTexts = [formatResult(input.result), ...input.messages.map((message) => message.text)];
-    const google = await readGoogleError(upstream, userTexts);
+    const google = await readGoogleError(upstream);
     return logUpstream("generateContent", {
       status: upstream.status,
       googleStatus: google.status,
-      googleMessage: google.message,
+      googleCode: google.code,
+      googleReason: google.reason,
+      googleDomain: google.domain,
     });
   }
   let payload: unknown;

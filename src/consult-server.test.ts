@@ -293,8 +293,9 @@ describe("handleConsult", () => {
     expect(await response.json()).toEqual({ ok: false, reason: "unavailable" });
     expect(fetchImpl).not.toHaveBeenCalled();
     expect(error.mock.calls[0]?.[0]).toBe("consult: Vertex AI auth failed");
-    expect(error.mock.calls[0]?.[1]).toMatchObject({ status: 400 });
+    expect(error.mock.calls[0]?.[1]).toEqual({ name: "Error", status: 400, code: undefined });
     expect(JSON.stringify(error.mock.calls)).not.toContain(TEST_OIDC_TOKEN);
+    expect(JSON.stringify(error.mock.calls)).not.toContain("invalid_grant");
     error.mockRestore();
   });
 
@@ -314,15 +315,24 @@ describe("handleConsult", () => {
     error.mockRestore();
   });
 
-  it("hides a Vertex AI failure from the user and logs its status without tokens or conversation text", async () => {
+  it("hides a Vertex AI failure from the user and logs only its structured fields", async () => {
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     const question = "今年中に使うものですか";
     const fetchImpl: typeof fetch = async () =>
       Response.json(
         {
           error: {
+            code: 403,
             status: "PERMISSION_DENIED",
             message: `denied ${TEST_ACCESS_TOKEN} for ${question} ${result.headline}`,
+            details: [
+              {
+                "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                reason: "IAM_PERMISSION_DENIED",
+                domain: "aiplatform.googleapis.com",
+                metadata: { note: `echo ${question}` },
+              },
+            ],
           },
         },
         { status: 403 },
@@ -338,12 +348,15 @@ describe("handleConsult", () => {
     expect(error).toHaveBeenCalledWith("consult: Vertex AI generateContent failed", {
       status: 403,
       googleStatus: "PERMISSION_DENIED",
-      googleMessage: expect.stringContaining("denied [token] for"),
+      googleCode: 403,
+      googleReason: "IAM_PERMISSION_DENIED",
+      googleDomain: "aiplatform.googleapis.com",
     });
     const logged = JSON.stringify(error.mock.calls);
     expect(logged).not.toContain(TEST_ACCESS_TOKEN);
     expect(logged).not.toContain(question);
     expect(logged).not.toContain(result.headline);
+    expect(logged).not.toContain("denied");
     error.mockRestore();
   });
 
