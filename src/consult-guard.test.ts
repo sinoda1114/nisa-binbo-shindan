@@ -32,6 +32,42 @@ function post(body: unknown, ip = "198.51.100.7"): Request {
   });
 }
 
+const encoder = new TextEncoder();
+
+function base64url(bytes: Uint8Array): string {
+  return btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function decodeBase64url(text: string): string {
+  return atob(text.replace(/-/g, "+").replace(/_/g, "/"));
+}
+
+async function hmac(key: Uint8Array<ArrayBuffer>, data: string): Promise<Uint8Array<ArrayBuffer>> {
+  const imported = await crypto.subtle.importKey("raw", key, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return new Uint8Array(await crypto.subtle.sign("HMAC", imported, encoder.encode(data)));
+}
+
+async function signPass(claims: unknown, label = "nisa:consult-pass:v1", secret = PASS_SECRET): Promise<string> {
+  const key = await hmac(encoder.encode(secret), label);
+  const payload = base64url(encoder.encode(JSON.stringify(claims)));
+  return `${payload}.${base64url(await hmac(key, payload))}`;
+}
+
+function passFrom(response: Response): string {
+  const header = response.headers.get("set-cookie") ?? "";
+  const match = /^nisa_pass=([^;]+);/.exec(header);
+  if (!match?.[1]) {
+    throw new Error("no pass cookie");
+  }
+  return match[1];
+}
+
+function postWithPass(body: unknown, pass: string, ip = "198.51.100.7"): Request {
+  const request = post(body, ip);
+  request.headers.set("cookie", `theme=dark; nisa_pass=${pass}`);
+  return request;
+}
+
 function cloudflareAndGemini() {
   const siteverify: URLSearchParams[] = [];
   const gemini: string[] = [];
@@ -119,10 +155,12 @@ describe("consult guard on Vercel", () => {
     expect(gemini).toHaveLength(0);
   });
 
-  it("rejects a request without a token", async () => {
+  it("asks for Turnstile when a request has neither a token nor a pass", async () => {
     const { fetchImpl } = cloudflareAndGemini();
     const response = await handleConsult(post({ result, messages: [] }), { env: VERCEL, fetchImpl });
     expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({ ok: false, reason: "turnstile_required" });
+    expect(response.headers.get("set-cookie")).toBeNull();
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
@@ -194,15 +232,23 @@ describe("consult guard on Vercel", () => {
 
   it("refuses when Upstash does not answer in time", async () => {
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    let reached: () => void = () => {};
+    const upstashReached = new Promise<void>((resolve) => {
+      reached = resolve;
+    });
     vi.stubGlobal(
       "fetch",
-      vi.fn<typeof fetch>(() => new Promise<Response>(() => {})),
+      vi.fn<typeof fetch>(() => {
+        reached();
+        return new Promise<Response>(() => {});
+      }),
     );
     const { fetchImpl, gemini } = cloudflareAndGemini();
     const pending = handleConsult(post({ result, messages: [], turnstileToken: "token" }), {
       env: VERCEL,
       fetchImpl,
     });
+    await upstashReached;
     await vi.advanceTimersByTimeAsync(10_000);
     const response = await pending;
     expect(response.status).toBe(503);
@@ -279,6 +325,158 @@ describe("consult guard on Vercel", () => {
       });
       expect(response.status).toBe(i < 300 ? 200 : 429);
     }
+  });
+});
+
+describe("consult pass cookie on Vercel", () => {
+  const NOW = Math.floor(new Date("2026-12-16T03:00:00Z").getTime() / 1000);
+  const claims = { v: 1, exp: NOW + 1800, n: "AAAAAAAAAAAAAAAAAAAAAA", ip: "198.51.100.7" };
+
+  async function firstPass() {
+    const upstash = fakeUpstash();
+    const cloud = cloudflareAndGemini();
+    const response = await handleConsult(post({ result, messages: [], turnstileToken: "token-1" }), {
+      env: VERCEL,
+      fetchImpl: cloud.fetchImpl,
+    });
+    expect(response.status).toBe(200);
+    return { ...cloud, upstash, response, pass: passFrom(response) };
+  }
+
+  it("sets a signed 30-minute pass with strict attributes once Turnstile passes", async () => {
+    const { response, pass } = await firstPass();
+    const attributes = (response.headers.get("set-cookie") ?? "").split("; ").slice(1);
+    expect(new Set(attributes)).toEqual(
+      new Set(["Max-Age=1800", "Path=/api/consult", "HttpOnly", "Secure", "SameSite=Strict"]),
+    );
+    const [payload] = pass.split(".");
+    const decoded: unknown = JSON.parse(decodeBase64url(payload ?? ""));
+    expect(decoded).toEqual({
+      v: 1,
+      exp: NOW + 1800,
+      n: expect.stringMatching(/^[A-Za-z0-9_-]{22}$/),
+      ip: "198.51.100.7",
+    });
+    expect(pass).toBe(await signPass(decoded));
+  });
+
+  it("answers later messages with the pass and no token, without calling siteverify", async () => {
+    const { pass } = await firstPass();
+    const { fetchImpl, siteverify, gemini } = cloudflareAndGemini();
+    for (let i = 1; i <= 3; i += 1) {
+      vi.setSystemTime(new Date(`2026-12-16T03:0${i}:00Z`));
+      const response = await handleConsult(postWithPass({ result, messages: [] }, pass), { env: VERCEL, fetchImpl });
+      expect(response.status).toBe(200);
+      expect(response.headers.get("set-cookie")).toBeNull();
+    }
+    expect(siteverify).toHaveLength(0);
+    expect(gemini).toHaveLength(3);
+  });
+
+  it("skips siteverify even when a request carries both a valid pass and a token", async () => {
+    const { pass } = await firstPass();
+    const { fetchImpl, siteverify, gemini } = cloudflareAndGemini();
+    const response = await handleConsult(postWithPass({ result, messages: [], turnstileToken: "t" }, pass), {
+      env: VERCEL,
+      fetchImpl,
+    });
+    expect(response.status).toBe(200);
+    expect(siteverify).toHaveLength(0);
+    expect(gemini).toHaveLength(1);
+  });
+
+  it("still counts every message against the per-IP limit", async () => {
+    const { pass } = await firstPass();
+    const { fetchImpl, gemini } = cloudflareAndGemini();
+    const ask = () => handleConsult(postWithPass({ result, messages: [] }, pass), { env: VERCEL, fetchImpl });
+    for (let i = 0; i < 7; i += 1) {
+      expect((await ask()).status).toBe(200);
+    }
+    const ninth = await ask();
+    expect(ninth.status).toBe(429);
+    expect(await ninth.json()).toEqual({ ok: false, reason: "limited", message: CONSULT_COPY.limited });
+    expect(gemini).toHaveLength(7);
+  });
+
+  const rejected: [string, () => Promise<string>][] = [
+    ["expired", async () => signPass({ ...claims, exp: NOW - 1 })],
+    ["signed for another app", async () => signPass(claims, "taishoku:consult-pass:v1")],
+    ["signed with another secret", async () => signPass(claims, "nisa:consult-pass:v1", FAIL_SECRET)],
+    ["a future version", async () => signPass({ ...claims, v: 2 })],
+    ["missing its nonce", async () => signPass({ v: 1, exp: NOW + 1800, ip: "198.51.100.7" })],
+    ["bound to another IP", async () => signPass({ ...claims, ip: "198.51.100.8" })],
+    ["missing its IP", async () => signPass({ v: 1, exp: NOW + 1800, n: claims.n })],
+    [
+      "tampered",
+      async () => {
+        const [, signature] = (await signPass(claims)).split(".");
+        return `${base64url(encoder.encode(JSON.stringify({ ...claims, exp: NOW + 86_400 })))}.${signature}`;
+      },
+    ],
+    ["not two parts", async () => `${await signPass(claims)}.extra`],
+    ["not base64url", async () => "e30=.e30="],
+    ["empty", async () => ""],
+  ];
+
+  it.each(rejected)("falls back to Turnstile when the pass is %s", async (_name, make) => {
+    const upstash = fakeUpstash();
+    const pass = await make();
+    const { fetchImpl, siteverify, gemini } = cloudflareAndGemini();
+    const bare = await handleConsult(postWithPass({ result, messages: [] }, pass), { env: VERCEL, fetchImpl });
+    expect(bare.status).toBe(403);
+    expect(await bare.json()).toEqual({ ok: false, reason: "turnstile_required" });
+    expect(upstash.keys).toEqual([]);
+    expect(gemini).toHaveLength(0);
+    const retried = await handleConsult(postWithPass({ result, messages: [], turnstileToken: "token-2" }, pass), {
+      env: VERCEL,
+      fetchImpl,
+    });
+    expect(retried.status).toBe(200);
+    expect(siteverify.map((form) => form.get("response"))).toEqual(["token-2"]);
+    expect(passFrom(retried)).not.toBe(pass);
+  });
+
+  it("refuses a pass replayed from another IP and accepts it from the same IPv6 /64", async () => {
+    const upstash = fakeUpstash();
+    const cloud = cloudflareAndGemini();
+    const first = await handleConsult(post({ result, messages: [], turnstileToken: "token-1" }, "2001:db8:1:2::1"), {
+      env: VERCEL,
+      fetchImpl: cloud.fetchImpl,
+    });
+    const pass = passFrom(first);
+    const ask = (ip: string) =>
+      handleConsult(postWithPass({ result, messages: [] }, pass, ip), { env: VERCEL, fetchImpl: cloud.fetchImpl });
+    expect((await ask("2001:db8:1:2::99")).status).toBe(200);
+    const replayed = await ask("203.0.113.50");
+    expect(replayed.status).toBe(403);
+    expect(await replayed.json()).toEqual({ ok: false, reason: "turnstile_required" });
+    expect((await ask("2001:db8:1:3::1")).status).toBe(403);
+    expect(cloud.siteverify).toHaveLength(1);
+    expect(cloud.gemini).toHaveLength(2);
+    expect(upstash.keys.some((key) => key.includes("203.0.113.50"))).toBe(false);
+  });
+
+  it("stops accepting the pass 30 minutes after it was issued", async () => {
+    const { pass } = await firstPass();
+    const { fetchImpl } = cloudflareAndGemini();
+    vi.setSystemTime(new Date("2026-12-16T03:29:59Z"));
+    expect((await handleConsult(postWithPass({ result, messages: [] }, pass), { env: VERCEL, fetchImpl })).status).toBe(
+      200,
+    );
+    vi.setSystemTime(new Date("2026-12-16T03:30:00Z"));
+    const expired = await handleConsult(postWithPass({ result, messages: [] }, pass), { env: VERCEL, fetchImpl });
+    expect(expired.status).toBe(403);
+    expect(await expired.json()).toEqual({ ok: false, reason: "turnstile_required" });
+  });
+
+  it("does not issue a pass when Turnstile fails", async () => {
+    const { fetchImpl } = cloudflareAndGemini();
+    const response = await handleConsult(post({ result, messages: [], turnstileToken: "token" }), {
+      env: { ...VERCEL, TURNSTILE_SECRET_KEY: FAIL_SECRET },
+      fetchImpl,
+    });
+    expect(response.status).toBe(403);
+    expect(response.headers.get("set-cookie")).toBeNull();
   });
 });
 

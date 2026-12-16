@@ -51,8 +51,8 @@ describe("consultResult", () => {
 
 
 describe("readConsultReply", () => {
-  it("keeps the failure reasons the panel words differently", () => {
-    for (const reason of ["unconfigured", "unverified", "limited"] as const) {
+  it("keeps the failure reasons the panel handles differently", () => {
+    for (const reason of ["unconfigured", "unverified", "turnstile_required", "limited"] as const) {
       expect(readConsultReply({ ok: false, reason, message: "x" })).toEqual({ ok: false, reason });
     }
     expect(readConsultReply({ ok: false, reason: "something-else" })).toEqual({

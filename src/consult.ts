@@ -38,11 +38,11 @@ export type ConsultMessage = {
   text: string;
 };
 
-export type ConsultFailure = "unconfigured" | "unavailable" | "unverified" | "limited";
+export type ConsultFailure = "unconfigured" | "unavailable" | "unverified" | "turnstile_required" | "limited";
 
 export type ConsultReply = { ok: true; text: string } | { ok: false; reason: ConsultFailure };
 
-const FAILURES: readonly ConsultFailure[] = ["unconfigured", "unverified", "limited"];
+const FAILURES: readonly ConsultFailure[] = ["unconfigured", "unverified", "turnstile_required", "limited"];
 
 export type ConsultThread = {
   messages: readonly ConsultMessage[];

@@ -76,6 +76,112 @@ const RATE_LIMITS = [
 
 const RATE_LIMIT_TIMEOUT_MS = 3_000;
 
+const PASS_COOKIE = "nisa_pass";
+const PASS_PATH = "/api/consult";
+const PASS_TTL_SECONDS = 30 * 60;
+const PASS_KEY_LABEL = "nisa:consult-pass:v1";
+const PASS_COOKIE_MAX = 512;
+const BASE64URL = /^[A-Za-z0-9_-]+$/;
+const NONCE = /^[A-Za-z0-9_-]{22}$/;
+
+const encoder = new TextEncoder();
+
+function toBase64url(bytes: Uint8Array): string {
+  let binary = "";
+  for (const byte of bytes) {
+    binary += String.fromCharCode(byte);
+  }
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function fromBase64url(text: string): Uint8Array<ArrayBuffer> | undefined {
+  if (!BASE64URL.test(text)) {
+    return undefined;
+  }
+  try {
+    const binary = atob(text.replace(/-/g, "+").replace(/_/g, "/"));
+    return Uint8Array.from(binary, (char) => char.charCodeAt(0));
+  } catch {
+    return undefined;
+  }
+}
+
+async function hmacKey(raw: Uint8Array<ArrayBuffer>, usages: KeyUsage[]): Promise<CryptoKey> {
+  return crypto.subtle.importKey("raw", raw, { name: "HMAC", hash: "SHA-256" }, false, usages);
+}
+
+async function passKey(secret: string): Promise<CryptoKey> {
+  const root = await hmacKey(encoder.encode(secret), ["sign"]);
+  const derived = new Uint8Array(await crypto.subtle.sign("HMAC", root, encoder.encode(PASS_KEY_LABEL)));
+  return hmacKey(derived, ["sign", "verify"]);
+}
+
+function nowSeconds(): number {
+  return Math.floor(Date.now() / 1000);
+}
+
+async function issuePass(key: CryptoKey, client: string): Promise<string> {
+  const nonce = toBase64url(crypto.getRandomValues(new Uint8Array(16)));
+  const payload = toBase64url(
+    encoder.encode(JSON.stringify({ v: 1, exp: nowSeconds() + PASS_TTL_SECONDS, n: nonce, ip: client })),
+  );
+  const signature = new Uint8Array(await crypto.subtle.sign("HMAC", key, encoder.encode(payload)));
+  const value = `${payload}.${toBase64url(signature)}`;
+  return `${PASS_COOKIE}=${value}; Max-Age=${PASS_TTL_SECONDS}; Path=${PASS_PATH}; HttpOnly; Secure; SameSite=Strict`;
+}
+
+function readPassCookie(request: Request): string | undefined {
+  const header = request.headers.get("cookie");
+  if (!header) {
+    return undefined;
+  }
+  for (const pair of header.split(";")) {
+    const [name, ...rest] = pair.split("=");
+    if (name?.trim() === PASS_COOKIE) {
+      return rest.join("=").trim();
+    }
+  }
+  return undefined;
+}
+
+async function hasValidPass(request: Request, key: CryptoKey, client: string): Promise<boolean> {
+  const value = readPassCookie(request);
+  if (!value || value.length > PASS_COOKIE_MAX) {
+    return false;
+  }
+  const parts = value.split(".");
+  const [payload, signature] = parts;
+  if (parts.length !== 2 || !payload || !signature) {
+    return false;
+  }
+  const signatureBytes = fromBase64url(signature);
+  const payloadBytes = fromBase64url(payload);
+  if (!signatureBytes || !payloadBytes) {
+    return false;
+  }
+  // subtle.verify compares the MAC in constant time.
+  const signed = await crypto.subtle.verify("HMAC", key, signatureBytes, encoder.encode(payload));
+  if (!signed) {
+    return false;
+  }
+  let claims: unknown;
+  try {
+    claims = JSON.parse(new TextDecoder().decode(payloadBytes));
+  } catch {
+    return false;
+  }
+  return (
+    isRecord(claims) &&
+    claims.v === 1 &&
+    typeof claims.exp === "number" &&
+    Number.isInteger(claims.exp) &&
+    claims.exp > nowSeconds() &&
+    typeof claims.n === "string" &&
+    NONCE.test(claims.n) &&
+    claims.ip === client
+  );
+}
+
 function callerIp(request: Request): string {
   const real = request.headers.get("x-real-ip")?.trim();
   const forwarded = request.headers.get("x-forwarded-for")?.split(",")[0]?.trim();
@@ -131,7 +237,7 @@ type ConsultDeps = {
 
 type Reply =
   | { ok: true; text: string }
-  | { ok: false; reason: "unconfigured" | "unavailable" }
+  | { ok: false; reason: "unconfigured" | "unavailable" | "turnstile_required" }
   | { ok: false; reason: "unverified" | "limited"; message: string };
 
 function processEnv(): ConsultEnv {
@@ -150,15 +256,12 @@ function normalizeKey(value: string | undefined): string | undefined {
   return trimmed;
 }
 
-function json(status: number, body: Reply): Response {
-  return Response.json(body, {
-    status,
-    headers: { "cache-control": "no-store" },
-  });
-}
-
-function unavailable(): Response {
-  return json(502, { ok: false, reason: "unavailable" });
+function json(status: number, body: Reply, setCookie?: string): Response {
+  const headers = new Headers({ "cache-control": "no-store" });
+  if (setCookie) {
+    headers.set("set-cookie", setCookie);
+  }
+  return Response.json(body, { status, headers });
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -422,28 +525,39 @@ export async function handleConsult(
   }
   const onVercel = normalizeKey(env.VERCEL_ENV) !== undefined;
   const ip = callerIp(request);
+  const client = rateLimitKey(ip);
+  let pass: string | undefined;
   if (onVercel) {
     const secret = normalizeKey(env.TURNSTILE_SECRET_KEY);
     if (!secret) {
       return json(503, { ok: false, reason: "unconfigured" });
     }
-    if (!(await passesTurnstile(fetchImpl, secret, input.turnstileToken, ip))) {
-      return json(403, { ok: false, reason: "unverified", message: consultCopy.unverified });
+    const key = await passKey(secret);
+    if (!(await hasValidPass(request, key, client))) {
+      if (!input.turnstileToken) {
+        return json(403, { ok: false, reason: "turnstile_required" });
+      }
+      if (!(await passesTurnstile(fetchImpl, secret, input.turnstileToken, ip))) {
+        return json(403, { ok: false, reason: "unverified", message: consultCopy.unverified });
+      }
+      pass = await issuePass(key, client);
     }
   }
+  const reply = (status: number, body: Reply) => json(status, body, pass);
+  const unavailable = () => reply(502, { ok: false, reason: "unavailable" });
   const upstash = upstashConfig(env);
   if (!upstash && onVercel) {
-    return json(503, { ok: false, reason: "unconfigured" });
+    return reply(503, { ok: false, reason: "unconfigured" });
   }
   if (upstash) {
     let allowed: boolean;
     try {
-      allowed = await withinRateLimit(upstash, rateLimitKey(ip));
+      allowed = await withinRateLimit(upstash, client);
     } catch {
-      return json(503, { ok: false, reason: "unavailable" });
+      return reply(503, { ok: false, reason: "unavailable" });
     }
     if (!allowed) {
-      return json(429, { ok: false, reason: "limited", message: consultCopy.limited });
+      return reply(429, { ok: false, reason: "limited", message: consultCopy.limited });
     }
   }
   let upstream: Response;
@@ -473,7 +587,7 @@ export async function handleConsult(
   if (!text) {
     return unavailable();
   }
-  return json(200, { ok: true, text });
+  return reply(200, { ok: true, text });
 }
 
 export default {
