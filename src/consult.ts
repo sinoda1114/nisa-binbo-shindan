@@ -44,6 +44,30 @@ export type ConsultReply = { ok: true; text: string } | { ok: false; reason: Con
 
 const FAILURES: readonly ConsultFailure[] = ["unconfigured", "unverified", "limited"];
 
+export type ConsultThread = {
+  messages: readonly ConsultMessage[];
+  draft: string;
+};
+
+export const EMPTY_THREAD: ConsultThread = { messages: [], draft: "" };
+
+export function settleConsult(
+  thread: ConsultThread,
+  question: string | undefined,
+  reply: ConsultReply,
+): ConsultThread {
+  if (reply.ok) {
+    const asked: ConsultMessage[] = question
+      ? [...thread.messages, { role: "user", text: question }]
+      : [...thread.messages];
+    return { messages: [...asked, { role: "model", text: reply.text }], draft: "" };
+  }
+  if (reply.reason === "unconfigured") {
+    return EMPTY_THREAD;
+  }
+  return { messages: thread.messages, draft: question ?? thread.draft };
+}
+
 export const CONSULT_LIMIT = {
   user: 600,
   model: 2_000,

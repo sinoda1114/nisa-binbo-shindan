@@ -593,23 +593,17 @@ a.btn {
   outline-offset: 3px;
 }
 
-.consult-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: 4;
-  background: rgb(28 22 18 / 0.55);
-}
-
 .consult-sheet {
   --margin-line: 0.7rem;
   position: fixed;
-  z-index: 5;
+  inset: auto;
   left: 50%;
   bottom: max(var(--space-3), env(safe-area-inset-bottom, 0px));
   width: min(28rem, calc(100% - var(--space-4)));
+  max-width: none;
   max-height: min(36rem, calc(100dvh - var(--space-6)));
+  margin: 0;
   overflow: auto;
-  display: flex;
   flex-direction: column;
   gap: var(--space-4);
   padding: var(--space-5) var(--space-4) var(--space-5)
@@ -624,9 +618,18 @@ a.btn {
     transparent calc(var(--margin-line) + 2px)
   );
   color: var(--ink);
+  border: 0;
   border-radius: 2px;
   box-shadow: var(--shadow-sheet);
   animation: consult-in 180ms ease-out both;
+}
+
+.consult-sheet[open] {
+  display: flex;
+}
+
+.consult-sheet::backdrop {
+  background: rgb(28 22 18 / 0.55);
 }
 
 .consult-head {

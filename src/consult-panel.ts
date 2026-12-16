@@ -1,10 +1,13 @@
 import {
   CONSULT_COPY,
   CONSULT_LIMIT,
+  EMPTY_THREAD,
   readConsultReply,
+  settleConsult,
   type ConsultMessage,
   type ConsultReply,
   type ConsultResult,
+  type ConsultThread,
 } from "./consult";
 import { loadTurnstile, turnstileToken } from "./turnstile";
 
@@ -55,7 +58,7 @@ async function requestConsult(
   }
 }
 
-export function mountConsult(desk: HTMLElement, sheet: HTMLElement, result: ConsultResult): void {
+export function mountConsult(desk: HTMLElement, result: ConsultResult): void {
   desk.classList.add("has-consult");
   if (TURNSTILE_SITE_KEY) {
     loadTurnstile().catch(() => undefined);
@@ -65,63 +68,39 @@ export function mountConsult(desk: HTMLElement, sheet: HTMLElement, result: Cons
   fab.setAttribute("aria-haspopup", "dialog");
   fab.setAttribute("aria-expanded", "false");
 
-  let dialog: HTMLDivElement | null = null;
-  let backdrop: HTMLDivElement | null = null;
+  let dialog: HTMLDialogElement | null = null;
   let controller: AbortController | null = null;
-  let messages: ConsultMessage[] = [];
-
-  function setBackgroundInert(inert: boolean) {
-    if (inert) {
-      sheet.setAttribute("inert", "");
-      fab.setAttribute("inert", "");
-      return;
-    }
-    sheet.removeAttribute("inert");
-    fab.removeAttribute("inert");
-  }
+  let thread: ConsultThread = EMPTY_THREAD;
 
   function close() {
+    dialog?.close();
+  }
+
+  function teardown(closed: HTMLDialogElement) {
+    if (dialog !== closed) {
+      return;
+    }
     controller?.abort();
     controller = null;
-    document.removeEventListener("keydown", onKey);
-    dialog?.remove();
-    backdrop?.remove();
     dialog = null;
-    backdrop = null;
-    setBackgroundInert(false);
+    closed.remove();
     document.body.style.overflow = "";
     fab.setAttribute("aria-expanded", "false");
     fab.focus({ preventScroll: true });
   }
 
-  function onKey(event: KeyboardEvent) {
-    if (!dialog) {
+  function closeOnBackdrop(event: MouseEvent) {
+    if (!dialog || event.target !== dialog) {
       return;
     }
-    if (event.key === "Escape") {
-      event.preventDefault();
+    const box = dialog.getBoundingClientRect();
+    const inside =
+      event.clientX >= box.left &&
+      event.clientX <= box.right &&
+      event.clientY >= box.top &&
+      event.clientY <= box.bottom;
+    if (!inside) {
       close();
-      return;
-    }
-    if (event.key !== "Tab") {
-      return;
-    }
-    const nodes = Array.from(dialog.querySelectorAll<HTMLElement>("button, textarea")).filter(
-      (node) => !node.hasAttribute("disabled"),
-    );
-    const first = nodes[0];
-    const last = nodes[nodes.length - 1];
-    if (!first || !last) {
-      return;
-    }
-    if (event.shiftKey && document.activeElement === first) {
-      event.preventDefault();
-      last.focus();
-      return;
-    }
-    if (!event.shiftKey && document.activeElement === last) {
-      event.preventDefault();
-      first.focus();
     }
   }
 
@@ -170,9 +149,10 @@ export function mountConsult(desk: HTMLElement, sheet: HTMLElement, result: Cons
     }
   }
 
-  function appendForm(root: HTMLElement, shown: readonly ConsultMessage[]) {
+  function appendForm(root: HTMLElement, draft: string) {
     const form = el("form", "consult-form");
     const field = el("textarea", "consult-input");
+    field.value = draft;
     field.rows = 3;
     field.maxLength = CONSULT_LIMIT.user;
     field.required = true;
@@ -187,12 +167,12 @@ export function mountConsult(desk: HTMLElement, sheet: HTMLElement, result: Cons
       if (text.length === 0) {
         return;
       }
-      void ask(shown, text);
+      void ask(text);
     });
     root.append(form);
   }
 
-  function paint(shown: readonly ConsultMessage[], phase: Phase) {
+  function paint(shown: readonly ConsultMessage[], phase: Phase, draft = "") {
     if (!dialog) {
       return;
     }
@@ -219,7 +199,7 @@ export function mountConsult(desk: HTMLElement, sheet: HTMLElement, result: Cons
       case "ready":
         dialog.append(el("p", "consult-note", CONSULT_COPY.note));
         appendLog(dialog, shown);
-        appendForm(dialog, shown);
+        appendForm(dialog, draft);
         return;
       default: {
         const unreachable: never = phase;
@@ -228,8 +208,11 @@ export function mountConsult(desk: HTMLElement, sheet: HTMLElement, result: Cons
     }
   }
 
-  async function ask(history: readonly ConsultMessage[], userText?: string) {
-    const pending = userText ? [...history, { role: "user" as const, text: userText }] : [...history];
+  async function ask(question?: string) {
+    const asked = thread;
+    const pending: ConsultMessage[] = question
+      ? [...asked.messages, { role: "user", text: question }]
+      : [...asked.messages];
     controller?.abort();
     const next = new AbortController();
     controller = next;
@@ -238,24 +221,19 @@ export function mountConsult(desk: HTMLElement, sheet: HTMLElement, result: Cons
     if (next.signal.aborted || controller !== next) {
       return;
     }
-    if (!visitor.ok) {
-      paint(pending, "unverified");
-      return;
-    }
-    const reply = await requestConsult(result, pending, visitor.token, next.signal);
+    const reply: ConsultReply = visitor.ok
+      ? await requestConsult(result, pending, visitor.token, next.signal)
+      : { ok: false, reason: "unverified" };
     if (next.signal.aborted || controller !== next) {
       return;
     }
+    thread = settleConsult(asked, question, reply);
     if (reply.ok) {
-      messages = [...pending, { role: "model", text: reply.text }];
-      paint(messages, "ready");
+      paint(thread.messages, "ready");
       return;
     }
     switch (reply.reason) {
       case "unconfigured":
-        messages = [];
-        paint([], "unconfigured");
-        return;
       case "unverified":
       case "limited":
         paint(pending, reply.reason);
@@ -292,22 +270,20 @@ export function mountConsult(desk: HTMLElement, sheet: HTMLElement, result: Cons
     if (dialog) {
       return;
     }
-    backdrop = el("div", "consult-backdrop");
-    backdrop.addEventListener("click", () => close());
-    dialog = el("div", "consult-sheet");
-    dialog.setAttribute("role", "dialog");
-    dialog.setAttribute("aria-modal", "true");
-    dialog.setAttribute("aria-labelledby", "consult-title");
-    desk.append(backdrop, dialog);
-    setBackgroundInert(true);
+    const opened = el("dialog", "consult-sheet");
+    opened.setAttribute("aria-labelledby", "consult-title");
+    opened.addEventListener("close", () => teardown(opened));
+    opened.addEventListener("click", closeOnBackdrop);
+    dialog = opened;
+    desk.append(opened);
+    opened.showModal();
     document.body.style.overflow = "hidden";
     fab.setAttribute("aria-expanded", "true");
-    document.addEventListener("keydown", onKey);
-    if (messages.length === 0) {
-      void ask([]);
+    if (thread.messages.length === 0) {
+      void ask();
       return;
     }
-    paint(messages, "ready");
+    paint(thread.messages, "ready", thread.draft);
   }
 
   fab.addEventListener("click", () => open());

@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { CONSULT_COPY, CONSULT_LIMIT, consultResult, readConsultReply } from "./consult";
+import {
+  CONSULT_COPY,
+  CONSULT_LIMIT,
+  EMPTY_THREAD,
+  consultResult,
+  readConsultReply,
+  settleConsult,
+} from "./consult";
 
 describe("consultResult", () => {
   it("sends the on-screen wording and drops finding ids", () => {
@@ -53,5 +60,43 @@ describe("readConsultReply", () => {
       reason: "unavailable",
     });
     expect(readConsultReply({ ok: true, text: " 答え " })).toEqual({ ok: true, text: "答え" });
+  });
+});
+
+describe("settleConsult", () => {
+  const opened = settleConsult(EMPTY_THREAD, undefined, { ok: true, text: "まず枠の使い方を見ましょう" });
+  const question = "積立の設定はどこで確認できますか";
+
+  it("keeps a refused question as the draft and leaves the conversation as it was", () => {
+    for (const reason of ["limited", "unverified", "unavailable"] as const) {
+      const refused = settleConsult(opened, question, { ok: false, reason });
+
+      expect(refused.messages).toEqual(opened.messages);
+      expect(refused.draft).toBe(question);
+    }
+  });
+
+  it("adds the question and the answer once a resend succeeds, and clears the draft", () => {
+    const refused = settleConsult(opened, question, { ok: false, reason: "limited" });
+    const answered = settleConsult(refused, refused.draft, { ok: true, text: "証券口座の積立設定です" });
+
+    expect(answered).toEqual({
+      messages: [
+        { role: "model", text: "まず枠の使い方を見ましょう" },
+        { role: "user", text: question },
+        { role: "model", text: "証券口座の積立設定です" },
+      ],
+      draft: "",
+    });
+  });
+
+  it("keeps an earlier draft when the opening request is refused", () => {
+    const refused = settleConsult(opened, question, { ok: false, reason: "limited" });
+
+    expect(settleConsult(refused, undefined, { ok: false, reason: "limited" }).draft).toBe(question);
+  });
+
+  it("drops the conversation when the server is not configured", () => {
+    expect(settleConsult(opened, question, { ok: false, reason: "unconfigured" })).toEqual(EMPTY_THREAD);
   });
 });
