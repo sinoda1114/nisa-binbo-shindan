@@ -1,12 +1,21 @@
 import { describe, expect, it, vi } from "vitest";
-import { GEMINI_MODEL, geminiRequestBody, handleConsult } from "../api/consult";
+import { GEMINI_MODEL, geminiRequestBody, handleConsult, vertexGenerateUrl } from "../api/consult";
 import { consultCopy, consultLimit, findings, verdicts } from "../server/screen-copy.js";
 import { CONSULT_COPY, CONSULT_LIMIT, VERDICT_LABEL } from "./consult";
 import { VERDICT_COPY } from "./diagnosis/diagnose";
 import { RULES } from "./diagnosis/rules";
+import {
+  TEST_ACCESS_TOKEN,
+  TEST_OIDC_TOKEN,
+  VERTEX_TEST_ENV,
+  VERTEX_URL,
+  realNetwork,
+  stubTokenExchange,
+  tokenExchange,
+} from "./test/vertex";
 
-const KEY = "test-gemini-key";
-const LOCAL = { GEMINI_API_KEY: KEY };
+const LOCAL = { ...VERTEX_TEST_ENV };
+const SECRETS = [TEST_OIDC_TOKEN, TEST_ACCESS_TOKEN];
 
 const deferred = RULES.find((rule) => rule.id === "quota-deferred");
 if (!deferred) {
@@ -47,7 +56,8 @@ describe("server screen copy", () => {
 });
 
 describe("handleConsult", () => {
-  it("does not call Gemini when the key is missing", async () => {
+  it("does not call Vertex AI when the GCP env is missing", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
     const fetchImpl = vi.fn();
     const response = await handleConsult(post({ result, messages: [] }), {
       env: {},
@@ -56,25 +66,51 @@ describe("handleConsult", () => {
     expect(response.status).toBe(503);
     expect(await response.json()).toEqual({ ok: false, reason: "unconfigured" });
     expect(fetchImpl).not.toHaveBeenCalled();
+    expect(tokenExchange).not.toHaveBeenCalled();
+    expect(error).toHaveBeenCalledWith("consult: Vertex AI env missing or invalid", {
+      invalid: Object.keys(VERTEX_TEST_ENV),
+    });
+    error.mockRestore();
   });
 
-  it("treats a blank key as unconfigured", async () => {
+  it("names a blank or malformed GCP variable in the log without its value", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
     const fetchImpl = vi.fn();
     const response = await handleConsult(post({ result, messages: [] }), {
-      env: { GEMINI_API_KEY: "  " },
+      env: { ...LOCAL, GCP_SERVICE_ACCOUNT_EMAIL: "  ", GCP_PROJECT_ID: "test-project/../other" },
       fetchImpl,
     });
-    expect(await response.json()).toEqual({ ok: false, reason: "unconfigured" });
+    expect(response.status).toBe(503);
+    expect(JSON.stringify(await response.json())).not.toContain("GCP_");
+    expect(error).toHaveBeenCalledWith("consult: Vertex AI env missing or invalid", {
+      invalid: ["GCP_PROJECT_ID", "GCP_SERVICE_ACCOUNT_EMAIL"],
+    });
+    expect(JSON.stringify(error.mock.calls)).not.toContain("other");
     expect(fetchImpl).not.toHaveBeenCalled();
+    error.mockRestore();
   });
 
-  it("sends the shown result and the user text, and keeps the key out of the body", async () => {
-    const seen: { url: string; key: string | null; body: string }[] = [];
+  it("uses the regional host outside the global location", () => {
+    const url = vertexGenerateUrl({
+      projectId: "test-project",
+      projectNumber: "1",
+      serviceAccountEmail: "a@b.iam.gserviceaccount.com",
+      poolId: "p",
+      providerId: "p",
+      location: "us-central1",
+    });
+    expect(url).toBe(
+      `https://us-central1-aiplatform.googleapis.com/v1/projects/test-project/locations/us-central1/publishers/google/models/${GEMINI_MODEL}:generateContent`,
+    );
+  });
+
+  it("exchanges the Vercel OIDC token for a service account token and calls Vertex AI with it", async () => {
+    const seen: { url: string; authorization: string | null; body: string }[] = [];
     const fetchImpl: typeof fetch = async (input, init) => {
       const headers = new Headers(init?.headers);
       seen.push({
         url: String(input),
-        key: headers.get("x-goog-api-key"),
+        authorization: headers.get("authorization"),
         body: String(init?.body),
       });
       return Response.json({
@@ -99,14 +135,26 @@ describe("handleConsult", () => {
 
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ ok: true, text: "今年の枠が残っています。" });
+    expect(tokenExchange).toHaveBeenCalledTimes(1);
+    expect(tokenExchange.mock.calls[0]?.[0]).toBe(TEST_OIDC_TOKEN);
+    expect(tokenExchange.mock.calls[0]?.[1]).toMatchObject({
+      type: "external_account",
+      audience: `//iam.googleapis.com/projects/${VERTEX_TEST_ENV.GCP_PROJECT_NUMBER}/locations/global/workloadIdentityPools/vercel/providers/vercel`,
+      subject_token_type: "urn:ietf:params:oauth:token-type:jwt",
+      token_url: "https://sts.googleapis.com/v1/token",
+      service_account_impersonation_url: `https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/${VERTEX_TEST_ENV.GCP_SERVICE_ACCOUNT_EMAIL}:generateAccessToken`,
+      scopes: ["https://www.googleapis.com/auth/cloud-platform"],
+    });
+    expect(seen).toHaveLength(1);
     const call = seen[0];
-    expect(call?.url).toBe(
-      `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`,
-    );
+    expect(call?.url).toBe(VERTEX_URL);
     expect(GEMINI_MODEL).toBe("gemini-3.5-flash");
-    expect(call?.url).not.toContain(KEY);
-    expect(call?.key).toBe(KEY);
-    expect(call?.body).not.toContain(KEY);
+    expect(call?.authorization).toBe(`Bearer ${TEST_ACCESS_TOKEN}`);
+    for (const secret of SECRETS) {
+      expect(call?.url).not.toContain(secret);
+      expect(call?.body).not.toContain(secret);
+    }
+    expect(realNetwork).not.toHaveBeenCalled();
     expect(call?.body).toContain(result.headline);
     expect(call?.body).toContain(deferred.title);
     expect(call?.body).toContain("今年中に使うものですか");
@@ -234,28 +282,78 @@ describe("handleConsult", () => {
     expect(response.status).toBe(200);
   });
 
-  it("hides a thrown error that contains the key", async () => {
+  it("does not call Vertex AI when the token exchange fails, and logs it without tokens", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    stubTokenExchange(async () => {
+      throw Object.assign(new Error(`invalid_grant for ${TEST_OIDC_TOKEN}`), { status: 400 });
+    });
+    const fetchImpl = vi.fn<typeof fetch>();
+    const response = await handleConsult(post({ result, messages: [] }), { env: LOCAL, fetchImpl });
+    expect(response.status).toBe(502);
+    expect(await response.json()).toEqual({ ok: false, reason: "unavailable" });
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(error.mock.calls[0]?.[0]).toBe("consult: Vertex AI auth failed");
+    expect(error.mock.calls[0]?.[1]).toMatchObject({ status: 400 });
+    expect(JSON.stringify(error.mock.calls)).not.toContain(TEST_OIDC_TOKEN);
+    error.mockRestore();
+  });
+
+  it("hides a thrown error that contains the access token", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
     const fetchImpl: typeof fetch = async () => {
-      throw new Error(`network ${KEY}`);
+      throw new Error(`network ${TEST_ACCESS_TOKEN}`);
     };
     const response = await handleConsult(post({ result, messages: [] }), {
       env: LOCAL,
       fetchImpl,
     });
     expect(response.status).toBe(502);
-    expect(JSON.stringify(await response.json())).not.toContain(KEY);
+    expect(JSON.stringify(await response.json())).not.toContain(TEST_ACCESS_TOKEN);
+    expect(error.mock.calls[0]?.[0]).toBe("consult: Vertex AI generateContent failed");
+    expect(JSON.stringify(error.mock.calls)).not.toContain(TEST_ACCESS_TOKEN);
+    error.mockRestore();
   });
 
-  it("hides upstream errors and does not echo the key", async () => {
+  it("hides a Vertex AI failure from the user and logs its status without tokens or conversation text", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const question = "今年中に使うものですか";
     const fetchImpl: typeof fetch = async () =>
-      Response.json({ error: { message: `rejected ${KEY}` } }, { status: 400 });
-    const response = await handleConsult(post({ result, messages: [] }), {
+      Response.json(
+        {
+          error: {
+            status: "PERMISSION_DENIED",
+            message: `denied ${TEST_ACCESS_TOKEN} for ${question} ${result.headline}`,
+          },
+        },
+        { status: 403 },
+      );
+    const response = await handleConsult(post({ result, messages: [{ role: "user", text: question }] }), {
       env: LOCAL,
       fetchImpl,
     });
     expect(response.status).toBe(502);
     const text = JSON.stringify(await response.json());
     expect(text).toContain("unavailable");
-    expect(text).not.toContain(KEY);
+    expect(text).not.toContain(TEST_ACCESS_TOKEN);
+    expect(error).toHaveBeenCalledWith("consult: Vertex AI generateContent failed", {
+      status: 403,
+      googleStatus: "PERMISSION_DENIED",
+      googleMessage: expect.stringContaining("denied [token] for"),
+    });
+    const logged = JSON.stringify(error.mock.calls);
+    expect(logged).not.toContain(TEST_ACCESS_TOKEN);
+    expect(logged).not.toContain(question);
+    expect(logged).not.toContain(result.headline);
+    error.mockRestore();
+  });
+
+  it("logs the finish reason when Vertex AI returns no text", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const fetchImpl: typeof fetch = async () =>
+      Response.json({ candidates: [{ finishReason: "SAFETY", content: { parts: [] } }] });
+    const response = await handleConsult(post({ result, messages: [] }), { env: LOCAL, fetchImpl });
+    expect(response.status).toBe(502);
+    expect(error).toHaveBeenCalledWith("consult: Vertex AI reply failed", { finishReason: "SAFETY" });
+    error.mockRestore();
   });
 });
