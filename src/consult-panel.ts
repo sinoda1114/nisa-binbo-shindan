@@ -71,6 +71,7 @@ export function mountConsult(desk: HTMLElement, result: ConsultResult): void {
   let dialog: HTMLDialogElement | null = null;
   let controller: AbortController | null = null;
   let thread: ConsultThread = EMPTY_THREAD;
+  let needsTurnstile = true;
 
   function close() {
     dialog?.close();
@@ -217,17 +218,24 @@ export function mountConsult(desk: HTMLElement, result: ConsultResult): void {
     const next = new AbortController();
     controller = next;
     paint(pending, "pending");
-    const visitor = await verifyVisitor(next.signal);
-    if (next.signal.aborted || controller !== next) {
-      return;
+    const stale = () => next.signal.aborted || controller !== next;
+    const send = async (withTurnstile: boolean): Promise<ConsultReply> => {
+      const visitor = withTurnstile ? await verifyVisitor(next.signal) : { ok: true as const, token: undefined };
+      if (!visitor.ok) {
+        return { ok: false, reason: "unverified" };
+      }
+      return requestConsult(result, pending, visitor.token, next.signal);
+    };
+    const firstWithTurnstile = needsTurnstile;
+    let reply = await send(firstWithTurnstile);
+    if (!reply.ok && reply.reason === "turnstile_required" && !firstWithTurnstile && !stale()) {
+      reply = await send(true);
     }
-    const reply: ConsultReply = visitor.ok
-      ? await requestConsult(result, pending, visitor.token, next.signal)
-      : { ok: false, reason: "unverified" };
-    if (next.signal.aborted || controller !== next) {
+    if (stale()) {
       return;
     }
     thread = settleConsult(asked, question, reply);
+    needsTurnstile = !reply.ok && (reply.reason === "unverified" || reply.reason === "turnstile_required");
     if (reply.ok) {
       paint(thread.messages, "ready");
       return;
@@ -237,6 +245,9 @@ export function mountConsult(desk: HTMLElement, result: ConsultResult): void {
       case "unverified":
       case "limited":
         paint(pending, reply.reason);
+        return;
+      case "turnstile_required":
+        paint(pending, "unverified");
         return;
       case "unavailable":
         paint(pending, "failed");
