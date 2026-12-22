@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { handleConsult, rateLimitKey } from "../api/consult";
 import { CONSULT_COPY, VERDICT_LABEL } from "./consult";
 import { VERDICT_COPY } from "./diagnosis/diagnose";
+import { VERTEX_TEST_ENV } from "./test/vertex";
 
 const PASS_SECRET = "1x0000000000000000000000000000000AA";
 const FAIL_SECRET = "2x0000000000000000000000000000000AA";
@@ -18,7 +19,7 @@ const result = {
 
 const VERCEL = {
   VERCEL_ENV: "production",
-  GEMINI_API_KEY: "test-gemini-key",
+  ...VERTEX_TEST_ENV,
   TURNSTILE_SECRET_KEY: PASS_SECRET,
   UPSTASH_REDIS_REST_URL: UPSTASH_URL,
   UPSTASH_REDIS_REST_TOKEN: "test-upstash-token",
@@ -484,7 +485,7 @@ describe("consult guard in local dev", () => {
   it("skips Turnstile and Upstash when VERCEL_ENV is unset", async () => {
     const { fetchImpl, siteverify, gemini } = cloudflareAndGemini();
     const response = await handleConsult(post({ result, messages: [] }), {
-      env: { GEMINI_API_KEY: "test-gemini-key" },
+      env: { ...VERTEX_TEST_ENV },
       fetchImpl,
     });
     expect(response.status).toBe(200);

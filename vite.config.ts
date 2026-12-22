@@ -60,5 +60,6 @@ export default defineConfig({
   plugins: [consultDevApi()],
   test: {
     include: ["src/**/*.test.ts"],
+    setupFiles: ["src/test/setup.ts"],
   },
 });

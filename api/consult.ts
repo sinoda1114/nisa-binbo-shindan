@@ -1,5 +1,7 @@
 import { Ratelimit } from "@upstash/ratelimit";
 import { Redis } from "@upstash/redis";
+import { getVercelOidcToken } from "@vercel/oidc";
+import { ExternalAccountClient } from "google-auth-library";
 import {
   consultCopy,
   consultLimit,
@@ -8,13 +10,7 @@ import {
   type ScreenVerdict,
 } from "../server/screen-copy.js";
 
-/**
- * generateContent クイックスタートが使う安定版のモデル ID。
- * https://ai.google.dev/gemini-api/docs/generate-content/quickstart
- */
 export const GEMINI_MODEL = "gemini-3.5-flash";
-
-const GEMINI_URL = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`;
 
 const SYSTEM_INSTRUCTION = [
   "あなたは、NISA貧乏診断の結果について相談に答える係です。",
@@ -508,6 +504,196 @@ function readModelText(payload: unknown): string | undefined {
   return joined.slice(0, consultLimit.model);
 }
 
+export type VertexConfig = Readonly<{
+  projectId: string;
+  projectNumber: string;
+  serviceAccountEmail: string;
+  poolId: string;
+  providerId: string;
+  location: string;
+}>;
+
+const PATH_SEGMENT = /^[a-z0-9][a-z0-9-]*$/;
+
+const VERTEX_ENV = {
+  projectId: { name: "GCP_PROJECT_ID", pattern: PATH_SEGMENT },
+  projectNumber: { name: "GCP_PROJECT_NUMBER", pattern: /^\d+$/ },
+  serviceAccountEmail: {
+    name: "GCP_SERVICE_ACCOUNT_EMAIL",
+    pattern: /^[a-z0-9-]+@[a-z0-9-]+\.iam\.gserviceaccount\.com$/,
+  },
+  poolId: { name: "GCP_WORKLOAD_IDENTITY_POOL_ID", pattern: PATH_SEGMENT },
+  providerId: { name: "GCP_WORKLOAD_IDENTITY_POOL_PROVIDER_ID", pattern: PATH_SEGMENT },
+  location: { name: "GCP_VERTEX_LOCATION", pattern: PATH_SEGMENT },
+} as const satisfies Record<keyof VertexConfig, { name: string; pattern: RegExp }>;
+
+export function readVertexConfig(env: ConsultEnv): VertexConfig | undefined {
+  const entries = Object.entries(VERTEX_ENV).map(
+    ([field, { name, pattern }]) => [field, name, env[name]?.trim(), pattern] as const,
+  );
+  const invalid = entries.filter(([, , value, pattern]) => !value || !pattern.test(value)).map(([, name]) => name);
+  if (invalid.length > 0) {
+    console.error("consult: Vertex AI env missing or invalid", { invalid });
+    return undefined;
+  }
+  return Object.fromEntries(entries.map(([field, , value]) => [field, value])) as VertexConfig;
+}
+
+export function vertexGenerateUrl(config: VertexConfig): string {
+  const host =
+    config.location === "global" ? "aiplatform.googleapis.com" : `${config.location}-aiplatform.googleapis.com`;
+  return `https://${host}/v1/projects/${config.projectId}/locations/${config.location}/publishers/google/models/${GEMINI_MODEL}:generateContent`;
+}
+
+const AUTH_TIMEOUT_MS = 10_000;
+const GENERATE_TIMEOUT_MS = 20_000;
+
+function logUpstream(stage: "auth" | "generateContent" | "reply", detail: Record<string, unknown>): undefined {
+  console.error(`consult: Vertex AI ${stage} failed`, detail);
+  return undefined;
+}
+
+function pickString(value: unknown): string | undefined {
+  return typeof value === "string" ? value : undefined;
+}
+
+function pickCode(value: unknown): string | number | undefined {
+  return typeof value === "number" || typeof value === "string" ? value : undefined;
+}
+
+/** Free-text messages can carry tokens or the conversation, so only structured fields reach the log. */
+function describeError(error: unknown): Record<string, unknown> {
+  if (!(error instanceof Error)) {
+    return { name: typeof error };
+  }
+  const { status, code } = error as { status?: unknown; code?: unknown };
+  return { name: error.name, status: pickCode(status), code: pickCode(code) };
+}
+
+type GoogleError = {
+  status: string | undefined;
+  code: number | string | undefined;
+  reason: string | undefined;
+  domain: string | undefined;
+};
+
+async function readGoogleError(response: Response): Promise<GoogleError> {
+  const text = await response.text().catch(() => "");
+  let error: unknown;
+  try {
+    error = (JSON.parse(text) as { error?: unknown }).error;
+  } catch {
+    error = undefined;
+  }
+  const record = isRecord(error) ? error : {};
+  const details = Array.isArray(record.details) ? record.details : [];
+  const info = details.find((detail): detail is Record<string, unknown> => isRecord(detail) && "reason" in detail);
+  return {
+    status: pickString(record.status),
+    code: pickCode(record.code),
+    reason: pickString(info?.reason),
+    domain: pickString(info?.domain),
+  };
+}
+
+function createVertexAuthClient(config: VertexConfig) {
+  const client = ExternalAccountClient.fromJSON({
+    type: "external_account",
+    audience: `//iam.googleapis.com/projects/${config.projectNumber}/locations/global/workloadIdentityPools/${config.poolId}/providers/${config.providerId}`,
+    subject_token_type: "urn:ietf:params:oauth:token-type:jwt",
+    token_url: "https://sts.googleapis.com/v1/token",
+    service_account_impersonation_url: `https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/${config.serviceAccountEmail}:generateAccessToken`,
+    subject_token_supplier: { getSubjectToken: () => getVercelOidcToken() },
+    scopes: ["https://www.googleapis.com/auth/cloud-platform"],
+  });
+  if (!client) {
+    throw new Error("external account config rejected");
+  }
+  return client;
+}
+
+let cachedAuth: { key: string; client: ReturnType<typeof createVertexAuthClient> } | undefined;
+
+function vertexAuthClient(config: VertexConfig) {
+  const key = JSON.stringify(config);
+  if (cachedAuth?.key !== key) {
+    cachedAuth = { key, client: createVertexAuthClient(config) };
+  }
+  return cachedAuth.client;
+}
+
+async function withTimeout<T>(work: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms} ms`)), ms);
+  });
+  try {
+    return await Promise.race([work, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchVertexAccessToken(config: VertexConfig): Promise<string | undefined> {
+  try {
+    const { token } = await withTimeout(vertexAuthClient(config).getAccessToken(), AUTH_TIMEOUT_MS, "token exchange");
+    if (!token) {
+      throw new Error("no access token returned");
+    }
+    return token;
+  } catch (error) {
+    return logUpstream("auth", describeError(error));
+  }
+}
+
+async function requestVertexReply(
+  fetchImpl: typeof fetch,
+  config: VertexConfig,
+  input: ConsultInput,
+): Promise<string | undefined> {
+  const accessToken = await fetchVertexAccessToken(config);
+  if (!accessToken) {
+    return undefined;
+  }
+  let upstream: Response;
+  try {
+    upstream = await fetchImpl(vertexGenerateUrl(config), {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${accessToken}`,
+      },
+      body: JSON.stringify(geminiRequestBody(input)),
+      signal: AbortSignal.timeout(GENERATE_TIMEOUT_MS),
+    });
+  } catch (error) {
+    return logUpstream("generateContent", describeError(error));
+  }
+  if (!upstream.ok) {
+    const google = await readGoogleError(upstream);
+    return logUpstream("generateContent", {
+      status: upstream.status,
+      googleStatus: google.status,
+      googleCode: google.code,
+      googleReason: google.reason,
+      googleDomain: google.domain,
+    });
+  }
+  let payload: unknown;
+  try {
+    payload = await upstream.json();
+  } catch {
+    return logUpstream("reply", { reason: "response body is not JSON" });
+  }
+  const text = readModelText(payload);
+  if (!text) {
+    const finishReason = (payload as { candidates?: { finishReason?: unknown }[] } | null)?.candidates?.[0]
+      ?.finishReason;
+    return logUpstream("reply", { finishReason: typeof finishReason === "string" ? finishReason : undefined });
+  }
+  return text;
+}
+
 export async function handleConsult(
   request: Request,
   { env, fetchImpl }: ConsultDeps = { env: processEnv(), fetchImpl: fetch },
@@ -515,8 +701,8 @@ export async function handleConsult(
   if (request.method !== "POST") {
     return new Response(null, { status: 405, headers: { "cache-control": "no-store" } });
   }
-  const apiKey = normalizeKey(env.GEMINI_API_KEY);
-  if (!apiKey) {
+  const vertex = readVertexConfig(env);
+  if (!vertex) {
     return json(503, { ok: false, reason: "unconfigured" });
   }
   const input = readInput(await request.text());
@@ -544,7 +730,6 @@ export async function handleConsult(
     }
   }
   const reply = (status: number, body: Reply) => json(status, body, pass);
-  const unavailable = () => reply(502, { ok: false, reason: "unavailable" });
   const upstash = upstashConfig(env);
   if (!upstash && onVercel) {
     return reply(503, { ok: false, reason: "unconfigured" });
@@ -560,32 +745,9 @@ export async function handleConsult(
       return reply(429, { ok: false, reason: "limited", message: consultCopy.limited });
     }
   }
-  let upstream: Response;
-  try {
-    upstream = await fetchImpl(GEMINI_URL, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "x-goog-api-key": apiKey,
-      },
-      body: JSON.stringify(geminiRequestBody(input)),
-      signal: AbortSignal.timeout(20_000),
-    });
-  } catch {
-    return unavailable();
-  }
-  if (!upstream.ok) {
-    return unavailable();
-  }
-  let payload: unknown;
-  try {
-    payload = await upstream.json();
-  } catch {
-    return unavailable();
-  }
-  const text = readModelText(payload);
+  const text = await requestVertexReply(fetchImpl, vertex, input);
   if (!text) {
-    return unavailable();
+    return reply(502, { ok: false, reason: "unavailable" });
   }
   return reply(200, { ok: true, text });
 }
