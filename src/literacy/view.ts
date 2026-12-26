@@ -66,6 +66,7 @@ function choiceButton(label: string, selected: boolean): HTMLButtonElement {
     label,
   );
   button.type = "button";
+  button.setAttribute("aria-pressed", String(selected));
   return button;
 }
 

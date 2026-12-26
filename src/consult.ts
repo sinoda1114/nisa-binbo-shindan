@@ -72,6 +72,7 @@ export const CONSULT_LIMIT = {
   user: 600,
   model: 2_000,
   messages: 1 + 12 * 2,
+  body: 32_000,
 } as const;
 
 export function consultResult(diagnosis: Diagnosis): ConsultResult {
@@ -84,6 +85,21 @@ export function consultResult(diagnosis: Diagnosis): ConsultResult {
       detail: finding.detail,
     })),
   };
+}
+
+/** Drops the oldest messages until the request fits what the server accepts. */
+export function consultRequestBody(
+  result: ConsultResult,
+  messages: readonly ConsultMessage[],
+  turnstileToken: string | undefined,
+): string {
+  let sent = messages.slice(-CONSULT_LIMIT.messages);
+  let body = JSON.stringify({ result, messages: sent, turnstileToken });
+  while (body.length > CONSULT_LIMIT.body && sent.length > 1) {
+    sent = sent.slice(1);
+    body = JSON.stringify({ result, messages: sent, turnstileToken });
+  }
+  return body;
 }
 
 export function readConsultReply(payload: unknown): ConsultReply {

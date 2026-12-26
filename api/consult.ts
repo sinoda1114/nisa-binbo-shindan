@@ -28,7 +28,6 @@ const SYSTEM_INSTRUCTION = [
 ].join("\n");
 
 const LIMIT = {
-  body: 32_000,
   headline: 400,
   summary: 2_000,
   title: 400,
@@ -229,6 +228,8 @@ type ConsultEnv = Readonly<Record<string, string | undefined>>;
 type ConsultDeps = {
   env: ConsultEnv;
   fetchImpl: typeof fetch;
+  /** Skips Turnstile and the rate limit. Only the local dev server may set this. */
+  unguarded: boolean;
 };
 
 type Reply =
@@ -329,11 +330,14 @@ function readMessages(value: unknown): ConsultMessage[] | undefined {
     }
     messages.push({ role: message.role, text });
   }
+  if (messages.length > 0 && messages[messages.length - 1]?.role !== "user") {
+    return undefined;
+  }
   return messages;
 }
 
 function readInput(raw: string): ConsultRequest | undefined {
-  if (raw.length > LIMIT.body) {
+  if (raw.length > consultLimit.body) {
     return undefined;
   }
   let payload: unknown;
@@ -696,7 +700,7 @@ async function requestVertexReply(
 
 export async function handleConsult(
   request: Request,
-  { env, fetchImpl }: ConsultDeps = { env: processEnv(), fetchImpl: fetch },
+  { env = processEnv(), fetchImpl = fetch, unguarded = false }: Partial<ConsultDeps> = {},
 ): Promise<Response> {
   if (request.method !== "POST") {
     return new Response(null, { status: 405, headers: { "cache-control": "no-store" } });
@@ -709,11 +713,10 @@ export async function handleConsult(
   if (!input) {
     return json(400, { ok: false, reason: "unavailable" });
   }
-  const onVercel = normalizeKey(env.VERCEL_ENV) !== undefined;
   const ip = callerIp(request);
   const client = rateLimitKey(ip);
   let pass: string | undefined;
-  if (onVercel) {
+  if (!unguarded) {
     const secret = normalizeKey(env.TURNSTILE_SECRET_KEY);
     if (!secret) {
       return json(503, { ok: false, reason: "unconfigured" });
@@ -731,7 +734,7 @@ export async function handleConsult(
   }
   const reply = (status: number, body: Reply) => json(status, body, pass);
   const upstash = upstashConfig(env);
-  if (!upstash && onVercel) {
+  if (!upstash && !unguarded) {
     return reply(503, { ok: false, reason: "unconfigured" });
   }
   if (upstash) {
