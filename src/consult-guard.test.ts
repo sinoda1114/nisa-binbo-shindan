@@ -140,6 +140,17 @@ describe("consult guard on Vercel", () => {
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
+  it("stays guarded when VERCEL_ENV is missing", async () => {
+    const { fetchImpl } = cloudflareAndGemini();
+    const { VERCEL_ENV: _omit, ...env } = VERCEL;
+    const unverified = await handleConsult(post({ result, messages: [] }), { env, fetchImpl });
+    expect(unverified.status).toBe(403);
+    expect(await unverified.json()).toEqual({ ok: false, reason: "turnstile_required" });
+    const unset = await handleConsult(post({ result, messages: [] }), { env: { ...VERTEX_TEST_ENV }, fetchImpl });
+    expect(unset.status).toBe(503);
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
   it("rejects a failed Turnstile check with a Japanese message and does not call Gemini", async () => {
     const { fetchImpl, siteverify, gemini } = cloudflareAndGemini();
     const response = await handleConsult(post({ result, messages: [], turnstileToken: "token" }), {
@@ -482,11 +493,12 @@ describe("consult pass cookie on Vercel", () => {
 });
 
 describe("consult guard in local dev", () => {
-  it("skips Turnstile and Upstash when VERCEL_ENV is unset", async () => {
+  it("skips Turnstile and Upstash only when the caller says it is unguarded", async () => {
     const { fetchImpl, siteverify, gemini } = cloudflareAndGemini();
     const response = await handleConsult(post({ result, messages: [] }), {
       env: { ...VERTEX_TEST_ENV },
       fetchImpl,
+      unguarded: true,
     });
     expect(response.status).toBe(200);
     expect(siteverify).toHaveLength(0);

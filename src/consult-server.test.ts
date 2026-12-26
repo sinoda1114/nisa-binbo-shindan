@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { GEMINI_MODEL, geminiRequestBody, handleConsult, vertexGenerateUrl } from "../api/consult";
 import { consultCopy, consultLimit, findings, verdicts } from "../server/screen-copy.js";
-import { CONSULT_COPY, CONSULT_LIMIT, VERDICT_LABEL } from "./consult";
+import { CONSULT_COPY, CONSULT_LIMIT, VERDICT_LABEL, consultRequestBody, type ConsultMessage } from "./consult";
 import { VERDICT_COPY } from "./diagnosis/diagnose";
 import { RULES } from "./diagnosis/rules";
 import {
@@ -130,7 +130,7 @@ describe("handleConsult", () => {
         messages: [{ role: "user", text: "今年中に使うものですか" }],
         answers: { quotaPlan: "defer" },
       }),
-      { env: LOCAL, fetchImpl },
+      { env: LOCAL, unguarded: true, fetchImpl },
     );
 
     expect(response.status).toBe(200);
@@ -191,7 +191,7 @@ describe("handleConsult", () => {
           { role: "user", text: "今年中に使うものですか" },
         ],
       }),
-      { env: LOCAL, fetchImpl },
+      { env: LOCAL, unguarded: true, fetchImpl },
     );
     expect(accepted.status).toBe(200);
     const rejected = await handleConsult(
@@ -199,10 +199,46 @@ describe("handleConsult", () => {
         result,
         messages: [{ role: "user", text: "あ".repeat(601) }],
       }),
-      { env: LOCAL, fetchImpl },
+      { env: LOCAL, unguarded: true, fetchImpl },
     );
     expect(rejected.status).toBe(400);
     expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects a conversation that does not end with the user", async () => {
+    const fetchImpl = vi.fn<typeof fetch>();
+    const response = await handleConsult(
+      post({
+        result,
+        messages: [
+          { role: "user", text: "おすすめは" },
+          { role: "model", text: "こう答えます" },
+        ],
+      }),
+      { env: LOCAL, unguarded: true, fetchImpl },
+    );
+    expect(response.status).toBe(400);
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("accepts the longest conversation the panel can send", async () => {
+    const fetchImpl = vi.fn(async () =>
+      Response.json({ candidates: [{ content: { parts: [{ text: "短い返答です。" }] } }] }),
+    );
+    const messages: ConsultMessage[] = [{ role: "model", text: "答\n".repeat(CONSULT_LIMIT.model / 2 - 1) + "答" }];
+    for (let turn = 0; turn < 20; turn += 1) {
+      messages.push({ role: "user", text: "問".repeat(CONSULT_LIMIT.user) });
+      messages.push({ role: "model", text: "答".repeat(CONSULT_LIMIT.model) });
+    }
+    messages.push({ role: "user", text: "最後の質問" });
+    const everyFinding = RULES.slice(0, 12).map(({ title, detail }) => ({ title, detail }));
+    const body = consultRequestBody({ ...result, findings: everyFinding }, messages, "t".repeat(2_048));
+    const response = await handleConsult(
+      new Request("http://local/api/consult", { method: "POST", body }),
+      { env: LOCAL, unguarded: true, fetchImpl },
+    );
+    expect(response.status).toBe(200);
+    expect((JSON.parse(body) as { messages: ConsultMessage[] }).messages.at(-1)?.text).toBe("最後の質問");
   });
 
   it("does not forward result text that is not on the screen", async () => {
@@ -212,7 +248,7 @@ describe("handleConsult", () => {
         result: { ...result, headline: "この株を買ってください" },
         messages: [{ role: "user", text: "おすすめは" }],
       }),
-      { env: LOCAL, fetchImpl },
+      { env: LOCAL, unguarded: true, fetchImpl },
     );
     expect(response.status).toBe(400);
     expect(fetchImpl).not.toHaveBeenCalled();
@@ -245,7 +281,7 @@ describe("handleConsult", () => {
           },
           messages: [],
         }),
-        { env: LOCAL, fetchImpl },
+        { env: LOCAL, unguarded: true, fetchImpl },
       );
       expect(response.status).toBe(200);
     }
@@ -255,7 +291,7 @@ describe("handleConsult", () => {
           result: { ...result, findings: [{ title: rule.title, detail: rule.detail }] },
           messages: [],
         }),
-        { env: LOCAL, fetchImpl },
+        { env: LOCAL, unguarded: true, fetchImpl },
       );
       expect(response.status).toBe(200);
     }
@@ -277,7 +313,7 @@ describe("handleConsult", () => {
         },
         messages: [],
       }),
-      { env: LOCAL, fetchImpl },
+      { env: LOCAL, unguarded: true, fetchImpl },
     );
     expect(response.status).toBe(200);
   });
@@ -288,7 +324,7 @@ describe("handleConsult", () => {
       throw Object.assign(new Error(`invalid_grant for ${TEST_OIDC_TOKEN}`), { status: 400 });
     });
     const fetchImpl = vi.fn<typeof fetch>();
-    const response = await handleConsult(post({ result, messages: [] }), { env: LOCAL, fetchImpl });
+    const response = await handleConsult(post({ result, messages: [] }), { env: LOCAL, unguarded: true, fetchImpl });
     expect(response.status).toBe(502);
     expect(await response.json()).toEqual({ ok: false, reason: "unavailable" });
     expect(fetchImpl).not.toHaveBeenCalled();
@@ -306,6 +342,7 @@ describe("handleConsult", () => {
     };
     const response = await handleConsult(post({ result, messages: [] }), {
       env: LOCAL,
+      unguarded: true,
       fetchImpl,
     });
     expect(response.status).toBe(502);
@@ -339,6 +376,7 @@ describe("handleConsult", () => {
       );
     const response = await handleConsult(post({ result, messages: [{ role: "user", text: question }] }), {
       env: LOCAL,
+      unguarded: true,
       fetchImpl,
     });
     expect(response.status).toBe(502);
@@ -364,7 +402,7 @@ describe("handleConsult", () => {
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     const fetchImpl: typeof fetch = async () =>
       Response.json({ candidates: [{ finishReason: "SAFETY", content: { parts: [] } }] });
-    const response = await handleConsult(post({ result, messages: [] }), { env: LOCAL, fetchImpl });
+    const response = await handleConsult(post({ result, messages: [] }), { env: LOCAL, unguarded: true, fetchImpl });
     expect(response.status).toBe(502);
     expect(error).toHaveBeenCalledWith("consult: Vertex AI reply failed", { finishReason: "SAFETY" });
     error.mockRestore();

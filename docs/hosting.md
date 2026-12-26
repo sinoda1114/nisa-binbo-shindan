@@ -23,7 +23,7 @@ GCP 側の信頼設定は Production の OIDC トークンだけを通します�
 
 ## 相談の保護
 
-相談の関数は、Vertex AI を呼ぶ前に Cloudflare Turnstile の確認と回数制限を通します。Vercel 上（`VERCEL_ENV` があるとき）は両方を必ず通し、設定が欠けていれば相談を始めません（503）。
+相談の関数は、Vertex AI を呼ぶ前に Cloudflare Turnstile の確認と回数制限を通します。既定で両方を必ず通し、設定が欠けていれば相談を始めません（503）。省けるのは、`unguarded` を渡すローカルの開発サーバー（`vite.config.ts`）とテストだけです。
 
 | 変数 | 置く場所 | 中身 |
 |---|---|---|
@@ -31,7 +31,7 @@ GCP 側の信頼設定は Production の OIDC トークンだけを通します�
 | `TURNSTILE_SECRET_KEY` | Vercel（Production・Preview） | 同じウィジェットのシークレットキー |
 | `UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN` | Vercel（Production・Preview） | Upstash Redis の REST 接続先。Vercel Marketplace 連携が入れる `KV_REST_API_URL` / `KV_REST_API_TOKEN` でもよい |
 
-回数は、IP ごとに 1 分 8 回・1 日 30 回、アプリ全体で 1 日 300 回です。Redis のキーは `nisa:` で始まり、IP（IPv6 は /64 単位）を回数のキーとして最長 1 日持ちます。全体の回数は、入力の検証と Turnstile を通った呼び出しだけを数えます。Redis が答えないときは相談を止めます。トークンは 1 回の送信ごとに取り直します。
+回数は、IP ごとに 1 分 8 回・1 日 30 回、アプリ全体で 1 日 300 回です。Redis のキーは `nisa:` で始まり、IP（IPv6 は /64 単位）を回数のキーとして最長 1 日持ちます。全体の回数は、入力の検証と Turnstile を通った呼び出しだけを数えます。Redis が答えないときは相談を止めます。Turnstile の確認は会話の最初に 1 回で、通ると 30 分有効な署名付き Cookie（`nisa_pass`）を返します。Cookie が切れたか、別の IP から届いたときは、確認をやり直します。
 
 ## ローカル
 
@@ -41,7 +41,7 @@ npm test
 npm run dev
 ```
 
-表示された URL（通常は `http://localhost:5173/`）を開きます。ローカルでは相談の AI は動きません。GCP の信頼設定が Production だけを通すので、`GCP_*` を渡しても 502、渡さなければ 503 になります。画面と保護の動きはテスト（`npm test`）で確かめます。テストは Vertex AI・STS・Vercel の OIDC を偽物に替え、外のホストへの通信を止めています。`VERCEL_ENV` を渡さなければ Turnstile と回数制限は省きます。画面のウィジェットを試すときは、Cloudflare のテスト用サイトキー `1x00000000000000000000AA` を `VITE_TURNSTILE_SITE_KEY` に渡します。
+表示された URL（通常は `http://localhost:5173/`）を開きます。ローカルでは相談の AI は動きません。GCP の信頼設定が Production だけを通すので、`GCP_*` を渡しても 502、渡さなければ 503 になります。画面と保護の動きはテスト（`npm test`）で確かめます。テストは Vertex AI・STS・Vercel の OIDC を偽物に替え、外のホストへの通信を止めています。`npm run dev` と `npm run preview` では Turnstile と回数制限を省きます。画面のウィジェットを試すときは、Cloudflare のテスト用サイトキー `1x00000000000000000000AA` を `VITE_TURNSTILE_SITE_KEY` に渡します。
 
 ## Pages から移した理由
 

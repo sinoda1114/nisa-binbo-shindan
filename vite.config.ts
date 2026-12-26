@@ -28,7 +28,7 @@ function consultDevApi(): Plugin {
           headers: { "content-type": "application/json" },
           body: req.method === "POST" ? new Uint8Array(raw) : undefined,
         });
-        const response = await handleConsult(request);
+        const response = await handleConsult(request, { unguarded: true });
         res.statusCode = response.status;
         const type = response.headers.get("content-type");
         if (type) {

@@ -15,14 +15,15 @@ Claude Code / Codex / Cursor 共通の入口です。運用ルールの詳細は
 - 検証は AI 自身が実行して PASS / FAIL を示す。ユーザーをテスターにしない。
 - lockfile をコミットし、依存は lockfile どおりに入れる（`npm ci` / `pnpm install --frozen-lockfile` / `uv sync --frozen` 等）。秘密情報をログ・出力・コミットに出さない。
 
-## このプロジェクト固有の値（TODO: 埋める）
+## このプロジェクト固有の値
 
 | 項目 | 値 |
 |---|---|
-| 目的 | |
-| 技術スタック | |
-| デプロイ先 / 本番 URL | |
-| タスク管理（Project 板） | |
+| 目的 | NISA の使い方と金融制度の理解を確かめる、ログイン不要の診断。NISA の結果画面には AI 相談がある |
+| 技術スタック | Vite + TypeScript（フレームワークなし）。AI 相談だけ `api/consult.ts`（Vercel Functions → Vertex AI）。DB なし |
+| デプロイ先 / 本番 URL | Vercel（main へのマージ = 本番）/ https://nisa-binbo-shindan.vercel.app 。詳細は `docs/hosting.md` |
+| タスク管理（Project 板） | GitHub Issue（専用の Project 板なし） |
+| 診断文を変えたとき | `npm run emit:consult-copy` で `server/screen-copy.js` を書き直す（忘れるとテストが落ちる） |
 
 ## テストの絞り込み実行（Vitest）
 

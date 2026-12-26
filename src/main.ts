@@ -211,11 +211,14 @@ function renderStart() {
 }
 
 function choiceButton(label: string, selected: boolean): HTMLButtonElement {
-  return el(
+  const button = el(
     "button",
     selected ? "btn btn-choice is-selected" : "btn btn-choice",
     label,
   );
+  button.type = "button";
+  button.setAttribute("aria-pressed", String(selected));
+  return button;
 }
 
 function addChoices<Field extends keyof Answers>(

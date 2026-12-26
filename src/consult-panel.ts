@@ -2,6 +2,7 @@ import {
   CONSULT_COPY,
   CONSULT_LIMIT,
   EMPTY_THREAD,
+  consultRequestBody,
   readConsultReply,
   settleConsult,
   type ConsultMessage,
@@ -41,11 +42,7 @@ async function requestConsult(
     response = await fetch("/api/consult", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        result,
-        messages: messages.slice(-CONSULT_LIMIT.messages),
-        turnstileToken: turnstile,
-      }),
+      body: consultRequestBody(result, messages, turnstile),
       signal,
     });
   } catch {
@@ -150,6 +147,13 @@ export function mountConsult(desk: HTMLElement, result: ConsultResult): void {
     }
   }
 
+  function scrollToLatest(root: HTMLElement) {
+    const latest = root.querySelector(".consult-log")?.lastElementChild;
+    if (latest) {
+      root.scrollTop += latest.getBoundingClientRect().top - root.getBoundingClientRect().top - 12;
+    }
+  }
+
   function appendForm(root: HTMLElement, draft: string) {
     const form = el("form", "consult-form");
     const field = el("textarea", "consult-input");
@@ -157,6 +161,9 @@ export function mountConsult(desk: HTMLElement, result: ConsultResult): void {
     field.rows = 3;
     field.maxLength = CONSULT_LIMIT.user;
     field.required = true;
+    field.addEventListener("input", () => {
+      thread = { ...thread, draft: field.value };
+    });
     field.placeholder = CONSULT_COPY.placeholder;
     field.setAttribute("aria-label", CONSULT_COPY.placeholder);
     const submit = el("button", "btn btn-primary", CONSULT_COPY.send);
@@ -196,11 +203,15 @@ export function mountConsult(desk: HTMLElement, result: ConsultResult): void {
         }
         dialog.append(status(shown.length === 0 ? CONSULT_COPY.opening : CONSULT_COPY.sending));
         focusClose(dialog);
+        scrollToLatest(dialog);
         return;
       case "ready":
         dialog.append(el("p", "consult-note", CONSULT_COPY.note));
         appendLog(dialog, shown);
         appendForm(dialog, draft);
+        if (shown.length > 1) {
+          scrollToLatest(dialog);
+        }
         return;
       default: {
         const unreachable: never = phase;
@@ -210,7 +221,8 @@ export function mountConsult(desk: HTMLElement, result: ConsultResult): void {
   }
 
   async function ask(question?: string) {
-    const asked = thread;
+    const asked: ConsultThread = question ? { ...thread, draft: question } : thread;
+    thread = asked;
     const pending: ConsultMessage[] = question
       ? [...asked.messages, { role: "user", text: question }]
       : [...asked.messages];

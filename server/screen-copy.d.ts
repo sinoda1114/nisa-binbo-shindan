@@ -10,6 +10,7 @@ export const consultLimit: {
   readonly user: number;
   readonly model: number;
   readonly messages: number;
+  readonly body: number;
 };
 
 export const consultCopy: {
